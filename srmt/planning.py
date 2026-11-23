@@ -1,13 +1,6 @@
-import cppimport.import_hook
-from pogema import GridConfig
 from follower_cpp.planner import planner
 
 from pydantic import BaseModel
-
-try:
-    from typing import Literal
-except ImportError:
-    from typing_extensions import Literal
 
 
 class PlannerConfig(BaseModel):
@@ -30,30 +23,41 @@ class Planner:
 
     def update(self, obs):
         num_agents = len(obs)
-        obs_radius = len(obs[0]['obstacles']) // 2
+        obs_radius = len(obs[0]["obstacles"]) // 2
         if self.planner is None:
-            self.planner = [planner(self.obstacles, 
-                                    self.cfg.use_static_cost, 
-                                    self.cfg.use_dynamic_cost, 
-                                    self.cfg.reset_dynamic_cost) for _ in range(num_agents)]
+            self.planner = [
+                planner(
+                    self.obstacles,
+                    self.cfg.use_static_cost,
+                    self.cfg.use_dynamic_cost,
+                    self.cfg.reset_dynamic_cost,
+                )
+                for _ in range(num_agents)
+            ]
             for i, p in enumerate(self.planner):
                 p.set_abs_start(self.starts[i])
             if self.cfg.use_static_cost:
-                pen_calc = planner(self.obstacles, 
-                                   self.cfg.use_static_cost, 
-                                   self.cfg.use_dynamic_cost, 
-                                   self.cfg.reset_dynamic_cost)
+                pen_calc = planner(
+                    self.obstacles,
+                    self.cfg.use_static_cost,
+                    self.cfg.use_dynamic_cost,
+                    self.cfg.reset_dynamic_cost,
+                )
                 penalties = pen_calc.precompute_penalty_matrix(obs_radius)
                 for p in self.planner:
                     p.set_penalties(penalties)
 
         for k in range(num_agents):
-            if obs[k]['xy'] == obs[k]['target_xy']:
+            if obs[k]["xy"] == obs[k]["target_xy"]:
                 continue
-            obs[k]['agents'][obs_radius][obs_radius] = 0
-            self.planner[k].update_occupations(obs[k]['agents'], (obs[k]['xy'][0] - obs_radius, obs[k]['xy'][1] - obs_radius), obs[k]['target_xy'])
-            obs[k]['agents'][obs_radius][obs_radius] = 1
-            self.planner[k].update_path(obs[k]['xy'], obs[k]['target_xy'])
+            obs[k]["agents"][obs_radius][obs_radius] = 0
+            self.planner[k].update_occupations(
+                obs[k]["agents"],
+                (obs[k]["xy"][0] - obs_radius, obs[k]["xy"][1] - obs_radius),
+                obs[k]["target_xy"],
+            )
+            obs[k]["agents"][obs_radius][obs_radius] = 1
+            self.planner[k].update_path(obs[k]["xy"], obs[k]["target_xy"])
 
     def get_path(self):
         results = []
@@ -73,5 +77,7 @@ class ResettablePlanner:
     def get_path(self):
         return self._agent.get_path()
 
-    def reset_states(self, ):
+    def reset_states(
+        self,
+    ):
         self._agent = Planner(self._cfg)

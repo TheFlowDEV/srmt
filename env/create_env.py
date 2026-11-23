@@ -11,9 +11,29 @@ import gymnasium
 import re
 from copy import deepcopy
 from pogema import GridConfig
+from pogema.grid import Grid
+
+if not hasattr(Grid, "get_colors_for_agent"):
+    Grid.get_colors_for_agent = lambda self, agent_idx=None: None
+if not hasattr(Grid, "get_colors"):
+    Grid.get_colors = lambda self, ignore_borders=False: None
 
 from env.custom_maps import MAPS_REGISTRY
 from srmt.preprocessing import wrap_preprocessors, PreprocessorConfig
+
+
+def parse_map_to_matrix(raw_map):
+    # Если это многострочный текст — делим на строки
+    if isinstance(raw_map, str):
+        lines = [line.strip() for line in raw_map.strip().splitlines() if line.strip()]
+    elif isinstance(raw_map, (list, tuple)):
+        lines = [str(line).strip() for line in raw_map]
+    else:
+        return raw_map
+
+    # Превращаем каждую строчку в список 0 и 1
+    # '.' и '0' -> свободная клетка (0), остальное (препятствие '#', '@', '1') -> 1
+    return [[0 if ch in ". 0" else 1 for ch in line] for line in lines]
 
 
 class ProvideGlobalObstacles(gymnasium.Wrapper):
@@ -24,13 +44,15 @@ class ProvideGlobalObstacles(gymnasium.Wrapper):
         return self.grid.get_agents_xy()
 
 
-def create_env_base(config: Environment, render_dir='renders'):
+def create_env_base(config: Environment, render_dir="renders"):
     env = pogema_v0(grid_config=config.grid_config)
     env = ProvideGlobalObstacles(env)
     if config.use_maps:
         env = MultiMapWrapper(env)
     if config.with_animation:
-        env = AnimationMonitor(env, AnimationConfig(directory=render_dir, egocentric_idx=None))
+        env = AnimationMonitor(
+            env, AnimationConfig(directory=render_dir, egocentric_idx=None)
+        )
 
     # adding runtime metrics
     env = RuntimeMetricWrapper(env)
@@ -38,18 +60,21 @@ def create_env_base(config: Environment, render_dir='renders'):
     return env
 
 
-def create_pogematmaze_env(config: Environment, render_dir='renders'):
+def create_pogematmaze_env(config: Environment, render_dir="renders"):
     env = pogema_v0(grid_config=config.grid_config)
     env = ProvideGlobalObstacles(env)
     if config.use_maps:
         env = MultiMapWrapper(env)
     if config.with_animation:
-        env = AnimationMonitor(env, AnimationConfig(directory=render_dir, egocentric_idx=None))
+        env = AnimationMonitor(
+            env, AnimationConfig(directory=render_dir, egocentric_idx=None)
+        )
 
     # adding runtime metrics
     env = RuntimeMetricWrapper(env)
 
     return env
+
 
 class RuntimeMetricWrapper(gymnasium.Wrapper):
     def __init__(self, env):
@@ -64,9 +89,9 @@ class RuntimeMetricWrapper(gymnasium.Wrapper):
         self._env_step_time += env_step_end - env_step_start
         if all(terminated) or all(truncated):
             final_time = time.monotonic() - self._start_time - self._env_step_time
-            if 'metrics' not in infos[0]:
-                infos[0]['metrics'] = {}
-            infos[0]['metrics'].update(runtime=final_time)
+            if "metrics" not in infos[0]:
+                infos[0]["metrics"] = {}
+            infos[0]["metrics"].update(runtime=final_time)
         return observations, rewards, terminated, truncated, infos
 
     def reset(self, **kwargs):
@@ -86,82 +111,142 @@ class MultiMapWrapper(gymnasium.Wrapper):
             for map_name in sorted(MAPS_REGISTRY):
                 if re.match(pattern, map_name):
                     cfg = deepcopy(self.grid_config)
-                    cfg.map = MAPS_REGISTRY[map_name]
+                    cfg.map = parse_map_to_matrix(MAPS_REGISTRY[map_name])
                     cfg.map_name = map_name
-                    
-                    if map_name.startswith('crossroads'):
-                        map_params = map_name.split('-')[-3:]
+
+                    if map_name.startswith("crossroads"):
+                        map_params = map_name.split("-")[-3:]
                         map_dim = int(map_params[0])
-                        x_range = list(map(int, map_params[1].split('_')))
-                        y_range = list(map(int, map_params[2].split('_')))
-                        
+                        x_range = list(map(int, map_params[1].split("_")))
+                        y_range = list(map(int, map_params[2].split("_")))
+
                         cfg.size = map_dim
                         cfg.agents_xy = [
-                            (self._rnd.choice(range(*x_range), 1)[0], 
-                             self._rnd.choice(range(*y_range), 1)[0]),
-                            (self._rnd.choice(range(*y_range), 1)[0], 
-                             self._rnd.choice(range(*(map_dim - np.array(x_range[::-1])).tolist()), 1)[0]),
-                            (self._rnd.choice(range(*(map_dim - np.array(x_range[::-1])).tolist()), 1)[0], 
-                             self._rnd.choice(range(*y_range), 1)[0]),
-                            (self._rnd.choice(range(*y_range), 1)[0], 
-                             self._rnd.choice(range(*x_range), 1)[0]),
-                            
-                            ]
+                            (
+                                self._rnd.choice(range(*x_range), 1)[0],
+                                self._rnd.choice(range(*y_range), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(*y_range), 1)[0],
+                                self._rnd.choice(
+                                    range(
+                                        *(map_dim - np.array(x_range[::-1])).tolist()
+                                    ),
+                                    1,
+                                )[0],
+                            ),
+                            (
+                                self._rnd.choice(
+                                    range(
+                                        *(map_dim - np.array(x_range[::-1])).tolist()
+                                    ),
+                                    1,
+                                )[0],
+                                self._rnd.choice(range(*y_range), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(*y_range), 1)[0],
+                                self._rnd.choice(range(*x_range), 1)[0],
+                            ),
+                        ]
                         cfg.targets_xy = [
-                            (self._rnd.choice(range(*(map_dim - np.array(x_range[::-1])).tolist()), 1)[0], 
-                             self._rnd.choice(range(*y_range), 1)[0]),
-                            (self._rnd.choice(range(*y_range), 1)[0], 
-                             self._rnd.choice(range(*x_range), 1)[0]),
-                            (self._rnd.choice(range(*x_range), 1)[0], 
-                             self._rnd.choice(range(*y_range), 1)[0]),
-                            (self._rnd.choice(range(*y_range), 1)[0], 
-                             self._rnd.choice(range(*(map_dim - np.array(x_range[::-1])).tolist()), 1)[0]),
-                            ]
-                    if map_name.startswith('bottlenecks50-v'):
+                            (
+                                self._rnd.choice(
+                                    range(
+                                        *(map_dim - np.array(x_range[::-1])).tolist()
+                                    ),
+                                    1,
+                                )[0],
+                                self._rnd.choice(range(*y_range), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(*y_range), 1)[0],
+                                self._rnd.choice(range(*x_range), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(*x_range), 1)[0],
+                                self._rnd.choice(range(*y_range), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(*y_range), 1)[0],
+                                self._rnd.choice(
+                                    range(
+                                        *(map_dim - np.array(x_range[::-1])).tolist()
+                                    ),
+                                    1,
+                                )[0],
+                            ),
+                        ]
+                    if map_name.startswith("bottlenecks50-v"):
                         map_dim = 50
-                        corrdor_len = int(map_name.split('-')[-1])
+                        corrdor_len = int(map_name.split("-")[-1])
                         roof = (map_dim - corrdor_len) // 2
                         print(f"{map_name}: corrdor_len {corrdor_len}, roof {roof}")
                         cfg.agents_xy = [
-                            (self._rnd.choice(range(0, roof), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0]),
-                            (self._rnd.choice(range(roof + corrdor_len, map_dim), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0])
-                            ]
+                            (
+                                self._rnd.choice(range(0, roof), 1)[0],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(roof + corrdor_len, map_dim), 1)[
+                                    0
+                                ],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                        ]
                         cfg.targets_xy = [
-                            (self._rnd.choice(range(roof + corrdor_len, map_dim), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0]),
-                            (self._rnd.choice(range(0, roof), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0])
-                            ]
-                    if map_name.startswith('bottlenecks9-v'):
+                            (
+                                self._rnd.choice(range(roof + corrdor_len, map_dim), 1)[
+                                    0
+                                ],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(0, roof), 1)[0],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                        ]
+                    if map_name.startswith("bottlenecks9-v"):
                         map_dim = 9
                         roof = 2
-                        corrdor_len = int(map_name.split('-')[-1].split('_len')[0])
-                        
-                                         
-                        
+                        corrdor_len = int(map_name.split("-")[-1].split("_len")[0])
+
                         cfg.agents_xy = [
-                            (self._rnd.choice(range(0, roof), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0]),
-                            #(roof*2 + corrdor_len-1, 0)
-                            (self._rnd.choice(range(roof + corrdor_len, roof*2 + corrdor_len), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0])
-                            ]
+                            (
+                                self._rnd.choice(range(0, roof), 1)[0],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                            # (roof*2 + corrdor_len-1, 0)
+                            (
+                                self._rnd.choice(
+                                    range(roof + corrdor_len, roof * 2 + corrdor_len), 1
+                                )[0],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                        ]
                         cfg.targets_xy = [
-                            (self._rnd.choice(range(roof + corrdor_len, roof*2 + corrdor_len), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0]),
-                            (self._rnd.choice(range(0, roof), 1)[0], 
-                             self._rnd.choice(range(0, map_dim), 1)[0])
-                            ]
-                        cfg.size = max(roof*2 + corrdor_len, map_dim)
-                        if 'train' not in map_name: 
-                            cfg.max_episode_steps = 2 * corrdor_len + 500 # 2 * 50 + 100 #
-                           cfg = GridConfig(**cfg.dict())
-                    zz = [(k, v) for k, v in cfg.dict().items() if k != 'map' ]
+                            (
+                                self._rnd.choice(
+                                    range(roof + corrdor_len, roof * 2 + corrdor_len), 1
+                                )[0],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                            (
+                                self._rnd.choice(range(0, roof), 1)[0],
+                                self._rnd.choice(range(0, map_dim), 1)[0],
+                            ),
+                        ]
+                        cfg.size = max(roof * 2 + corrdor_len, map_dim)
+                        if "train" not in map_name:
+                            cfg.max_episode_steps = (
+                                2 * corrdor_len + 500
+                            )  # 2 * 50 + 100 #
+                            cfg = GridConfig(**cfg.dict())
                     self._configs.append(cfg)
             if not self._configs:
-                raise KeyError(f"No map matching: {pattern}, among maps {sorted(MAPS_REGISTRY.keys())}")
+                raise KeyError(
+                    f"No map matching: {pattern}, among maps {sorted(MAPS_REGISTRY.keys())}"
+                )
         self.print_configs = self._configs.copy()
 
     def reset(self, seed=None, **kwargs):
@@ -181,5 +266,5 @@ def main():
     env.render()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

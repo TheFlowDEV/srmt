@@ -1,6 +1,5 @@
 import numpy as np
 import gymnasium
-import inspect
 from gymnasium import ObservationWrapper
 from gymnasium.spaces import Box, Dict
 
@@ -28,7 +27,9 @@ def wrap_preprocessors(env, config: PreprocessorConfig, auto_reset=False):
     env = FollowerWrapper(env=env, config=config)
     if config.anontargets:
         env = AnonymousTargetsWrapper(env)
-    env = CutObservationWrapper(env, target_observation_radius=config.network_input_radius)
+    env = CutObservationWrapper(
+        env, target_observation_radius=config.network_input_radius
+    )
     env = ConcatPositionalFeatures(env)
     if config.meta_agent:
         env = SingleAgentEnvWrapper(env=env, config=config)
@@ -40,7 +41,9 @@ def wrap_preprocessors(env, config: PreprocessorConfig, auto_reset=False):
 def wrap_pogematmaze_preprocessors(env, config: PreprocessorConfig, auto_reset=False):
     if config.anontargets:
         env = AnonymousTargetsWrapper(env)
-    env = CutObservationWrapper(env, target_observation_radius=config.network_input_radius)
+    env = CutObservationWrapper(
+        env, target_observation_radius=config.network_input_radius
+    )
     env = ConcatPositionalFeatures(env)
     if auto_reset:
         env = AutoResetWrapper(env)
@@ -56,7 +59,7 @@ class FollowerWrapper(ObservationWrapper):
         self.prev_goals = None
         self.intrinsic_reward = None
         self.episode_rewards = []
-        #self.turned_agent_idx = None
+        # self.turned_agent_idx = None
 
     @staticmethod
     def get_relative_xy(x, y, tx, ty, obs_radius):
@@ -73,73 +76,100 @@ class FollowerWrapper(ObservationWrapper):
         paths = self.re_plan.get_path()
 
         new_goals = []  # Initialize a list to store new goals for each agent.
-        intrinsic_rewards = []  # Initialize a list to store intrinsic rewards for each agent.
+        intrinsic_rewards = (
+            []
+        )  # Initialize a list to store intrinsic rewards for each agent.
 
         for k, path in enumerate(paths):
             obs = observations[k]
 
-            if path is None: #or path == []:
-                new_goals.append(obs['target_xy'])  # Use the target position as a new goal.
-                path = []
-            else:
-                subgoal_achieved = self.prev_goals and obs['xy'] == self.prev_goals[k]
-                intrinsic_rewards.append(self._cfg.intrinsic_target_reward if subgoal_achieved else 0.0)
-                new_goals.append(path[1])
+            position = tuple(obs["xy"])
+            subgoal_achieved = (
+                self.prev_goals is not None and position == self.prev_goals[k]
+            )
+            intrinsic_rewards.append(
+                self._cfg.intrinsic_target_reward if subgoal_achieved else 0.0
+            )
+
+            path = path or []
+            next_subgoal = tuple(path[1] if len(path) > 1 else obs["target_xy"])
+            # The planner can keep a cached path after an agent reaches its goal.
+            new_goals.append(next_subgoal if next_subgoal != position else None)
 
             # Set obstacle values to -1.0 in the observation.
-            obs['obstacles'][obs['obstacles'] > 0] *= -1
+            obs["obstacles"][obs["obstacles"] > 0] *= -1
 
             # Adding path to the observation, setting path values to +1.0.
-            r = obs['obstacles'].shape[0] // 2
+            r = obs["obstacles"].shape[0] // 2
             for idx, (gx, gy) in enumerate(path):
-                x, y = self.get_relative_xy(*obs['xy'], gx, gy, r)
+                x, y = self.get_relative_xy(*obs["xy"], gx, gy, r)
                 if x is not None and y is not None:
-                    obs['obstacles'][x, y] = 1.0 #* 1e-2
+                    obs["obstacles"][x, y] = 1.0  # * 1e-2
                 else:
                     break
-        
+
         self.prev_goals = new_goals
         self.intrinsic_reward = intrinsic_rewards
         return observations
 
     def get_intrinsic_rewards(self, reward, action=None, obs=None):
-        
-        if self._cfg.network_input_radius == 5: # meaning mazes
-            for agent_idx, r in enumerate(reward):    
+        if self._cfg.network_input_radius == 5:  # mazes
+            for agent_idx in range(len(reward)):
                 reward[agent_idx] = self.intrinsic_reward[agent_idx]
             return reward
-        else: # for bottlenecks
-            if (self._cfg.any_move_reward == True) and (action is not None):
-                
-                for agent_idx, r in enumerate(reward):
-                    if reward[agent_idx] == -1:
-                        reward[agent_idx] = 0.
+
+        for agent_idx, r in enumerate(reward):
+            upd_reward = None
+            if (self._cfg.any_move_reward is True) and (action is not None):
+                if reward[agent_idx] != 1:
+                    if action[agent_idx] == 0:  # agent stayed at current location
+                        reward[agent_idx] = -self._cfg.intrinsic_target_reward / 2.0
                     else:
-        
-                        if reward[agent_idx] != 1:
-                            if action[agent_idx] == 0: # means agent predicted hold action
-                                reward[agent_idx] = 0. #-self._cfg.intrinsic_target_reward / 2.
-                            else:
-                                reward[agent_idx] = -self._cfg.intrinsic_target_reward # 0.
-                    
-                return reward
+                        reward[agent_idx] = -self._cfg.intrinsic_target_reward
+            elif self._cfg.const_reward is True:
+                upd_reward = -self._cfg.intrinsic_target_reward
+            elif self._cfg.reversed_reward is True:
+                if self.intrinsic_reward[agent_idx] == 0:
+                    upd_reward = -self._cfg.intrinsic_target_reward
+                else:
+                    upd_reward = -self._cfg.intrinsic_target_reward / 2.0
+            elif self._cfg.positive_reward is True:
+                upd_reward = self.intrinsic_reward[agent_idx]
             else:
-                assert False
-            
+                if self.intrinsic_reward[agent_idx] == 0:
+                    upd_reward = -self._cfg.intrinsic_target_reward / 2.0
+                else:
+                    upd_reward = -self.intrinsic_reward[agent_idx]
+
+            if upd_reward is not None:
+                if self._cfg.target_reward:
+                    if reward[agent_idx] != 1:
+                        reward[agent_idx] = upd_reward
+                else:
+                    reward[agent_idx] = upd_reward
+        return reward
 
     def step(self, action):
-        
+
         observation, reward, done, tr, info = self.env.step(action)
         raw_obs = observation.copy()
-        return self.observation(observation), self.get_intrinsic_rewards(reward, action=action, obs=raw_obs), done, tr, info
+        return (
+            self.observation(observation),
+            self.get_intrinsic_rewards(reward, action=action, obs=raw_obs),
+            done,
+            tr,
+            info,
+        )
 
     def reset_state(self):
         self.re_plan.reset_states()
-        self.re_plan._agent.add_grid_obstacles(self.get_global_obstacles(), self.get_global_agents_xy())
+        self.re_plan._agent.add_grid_obstacles(
+            self.get_global_obstacles(), self.get_global_agents_xy()
+        )
 
         self.prev_goals = None
         self.intrinsic_reward = None
-        #self.turned_agent_idx = None
+        # self.turned_agent_idx = None
 
     def reset(self, **kwargs):
         observations, infos = self.env.reset(**kwargs)
@@ -152,7 +182,9 @@ class AnonymousTargetsWrapper(ObservationWrapper):
     def __init__(self, env):
         super().__init__(env)
         full_size = self.grid_config.obs_radius * 2 + 1
-        self.observation_space['anonymous_targets'] = gymnasium.spaces.Box(0.0, 1.0, shape=(full_size, full_size))
+        self.observation_space["anonymous_targets"] = gymnasium.spaces.Box(
+            0.0, 1.0, shape=(full_size, full_size)
+        )
 
     def observation(self, observations):
         targets_xy = self.env.get_targets_xy()
@@ -166,7 +198,9 @@ class AnonymousTargetsWrapper(ObservationWrapper):
             r = self.grid_config.obs_radius
             # Removing own target
             self._anonymous_targets[targets_xy[agent_idx]] = 0.0
-            obs['anonymous_targets'] = self._anonymous_targets[x - r:x + r + 1, y - r:y + r + 1].astype(np.float32)
+            obs["anonymous_targets"] = self._anonymous_targets[
+                x - r : x + r + 1, y - r : y + r + 1
+            ].astype(np.float32)
             self._anonymous_targets[targets_xy[agent_idx]] = 1.0
         # Removing targets on global grid
         for tx, ty in targets_xy:
@@ -176,31 +210,43 @@ class AnonymousTargetsWrapper(ObservationWrapper):
 
     def step(self, action):
         observation, reward, done, tr, info = self.env.step(action)
-        if hasattr(self, 'get_intrinsic_rewards') and callable(self.get_intrinsic_rewards):
-            return self.observation(observation), self.get_intrinsic_rewards(reward, action=action), done, tr, info
+        if hasattr(self, "get_intrinsic_rewards") and callable(
+            self.get_intrinsic_rewards
+        ):
+            return (
+                self.observation(observation),
+                self.get_intrinsic_rewards(reward, action=action),
+                done,
+                tr,
+                info,
+            )
         else:
             return self.observation(observation), reward, done, tr, info
-        
+
     def reset(self, **kwargs):
         observations, infos = self.env.reset(**kwargs)
         self.reset_state()
         return self.observation(observations), infos
 
     def reset_state(self):
-        self._anonymous_targets = np.zeros_like(self.env.get_obstacles(), dtype=np.float32)
+        self._anonymous_targets = np.zeros_like(
+            self.env.get_obstacles(), dtype=np.float32
+        )
 
 
 class CutObservationWrapper(ObservationWrapper):
     def __init__(self, env, target_observation_radius):
         super().__init__(env)
         self._target_obs_radius = target_observation_radius
-        self._initial_obs_radius = self.env.observation_space['obstacles'].shape[0] // 2
+        self._initial_obs_radius = self.env.observation_space["obstacles"].shape[0] // 2
 
         for key, value in self.observation_space.items():
             d = self._initial_obs_radius * 2 + 1
             if value.shape == (d, d):
                 r = self._target_obs_radius
-                self.observation_space[key] = Box(0.0, 1.0, shape=(r * 2 + 1, r * 2 + 1))
+                self.observation_space[key] = Box(
+                    0.0, 1.0, shape=(r * 2 + 1, r * 2 + 1)
+                )
 
     def observation(self, observations):
         tr = self._target_obs_radius
@@ -209,8 +255,8 @@ class CutObservationWrapper(ObservationWrapper):
 
         for obs in observations:
             for key, value in obs.items():
-                if hasattr(value, 'shape') and value.shape == (d, d):
-                    obs[key] = value[ir - tr:ir + tr + 1, ir - tr:ir + tr + 1]
+                if hasattr(value, "shape") and value.shape == (d, d):
+                    obs[key] = value[ir - tr : ir + tr + 1, ir - tr : ir + tr + 1]
 
         return observations
 
@@ -222,7 +268,7 @@ class ConcatPositionalFeatures(ObservationWrapper):
         self.to_concat = []
 
         observation_space = Dict()
-        full_size = self.env.observation_space['obstacles'].shape[0]
+        full_size = self.env.observation_space["obstacles"].shape[0]
 
         for key, value in self.observation_space.items():
             if value.shape == (full_size, full_size):
@@ -231,13 +277,13 @@ class ConcatPositionalFeatures(ObservationWrapper):
                 observation_space[key] = value
 
         obs_shape = (len(self.to_concat), full_size, full_size)
-        observation_space['obs'] = Box(0.0, 1.0, shape=obs_shape)
+        observation_space["obs"] = Box(0.0, 1.0, shape=obs_shape)
         self.to_concat.sort(key=self.key_comparator)
         self.observation_space = observation_space
-        #print(f"to_concat features {self.to_concat}")
+        # print(f"to_concat features {self.to_concat}")
 
     def observation(self, observations):
-        
+
         for agent_idx, obs in enumerate(observations):
             main_obs = np.concatenate([obs[key][None] for key in self.to_concat])
             for key in self.to_concat:
@@ -245,16 +291,16 @@ class ConcatPositionalFeatures(ObservationWrapper):
 
             for key in obs:
                 obs[key] = np.array(obs[key], dtype=np.float32)
-            observations[agent_idx]['obs'] = main_obs.astype(np.float32)
+            observations[agent_idx]["obs"] = main_obs.astype(np.float32)
         return observations
 
     @staticmethod
     def key_comparator(x):
-        if x == 'obstacles':
-            return '0_' + x
-        elif 'agents' in x:
-            return '1_' + x
-        return '2_' + x
+        if x == "obstacles":
+            return "0_" + x
+        elif "agents" in x:
+            return "1_" + x
+        return "2_" + x
 
 
 class AutoResetWrapper(gymnasium.Wrapper):
@@ -270,10 +316,12 @@ class SingleAgentEnvWrapper(ObservationWrapper):
         super().__init__(env)
         self._cfg: PreprocessorConfig = config
         if not config.meta_agent:
-            raise ValueError(f"meta_agent is True but SingleAgentEnvWrapper is called with Prepro cfg: {config}")
+            raise ValueError(
+                f"meta_agent is True but SingleAgentEnvWrapper is called with Prepro cfg: {config}"
+            )
 
         self.inner_num_agents = env.grid_config.num_agents
-        full_size = self.observation_space['obs'].shape[-1]
+        full_size = self.observation_space["obs"].shape[-1]
 
         observation_space = Dict()
         self.obs_keys = []
@@ -281,11 +329,13 @@ class SingleAgentEnvWrapper(ObservationWrapper):
             self.obs_keys.append(key)
 
             new_shape = (self.inner_num_agents,) + value.shape
-        
+
             if value.shape[-2:] == (full_size, full_size):
                 self.observation_space[key] = Box(0.0, 1.0, shape=new_shape)
             else:
-                self.observation_space[key] = Box(low=-1024, high=1024, shape=new_shape, dtype=int)
+                self.observation_space[key] = Box(
+                    low=-1024, high=1024, shape=new_shape, dtype=int
+                )
         self.observation_space = observation_space
 
     def observation(self, observations):
@@ -294,16 +344,24 @@ class SingleAgentEnvWrapper(ObservationWrapper):
         for key in self.obs_keys():
             new_observations[key] = np.stack([obs[key] for obs in observations])
         return [new_observations]
-    
+
     def step(self, action):
         # incoming action is a list of per-agent actions but for a single agent it is what? a dict of actions per each agent?
         observation, reward, done, tr, info = self.env.step(action)
         raw_obs = observation.copy()
-        return self.observation(observation), self.get_intrinsic_rewards(reward, action=action, obs=raw_obs), done, tr, info
+        return (
+            self.observation(observation),
+            self.get_intrinsic_rewards(reward, action=action, obs=raw_obs),
+            done,
+            tr,
+            info,
+        )
 
     def reset_state(self):
         self.re_plan.reset_states()
-        self.re_plan._agent.add_grid_obstacles(self.get_global_obstacles(), self.get_global_agents_xy())
+        self.re_plan._agent.add_grid_obstacles(
+            self.get_global_obstacles(), self.get_global_agents_xy()
+        )
 
         self.prev_goals = None
         self.intrinsic_reward = None

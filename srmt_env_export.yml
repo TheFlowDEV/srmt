@@ -23,6 +23,7 @@ dependencies:
   - tk=8.6.13=noxft_h4845f30_101
   - wheel=0.43.0=pyhd8ed1ab_1
   - xz=5.2.6=h166bdaf_0
+  - pip
   - pip:
       - absl-py==2.1.0
       - ansi2html==1.9.2
@@ -188,8 +189,8 @@ dependencies:
       - platformdirs==4.2.2
       - plotly==5.23.0
       - pluggy==1.5.0
-      - git+https://github.com/Aloriosa/pogema.git@28b716965757f4438eccaa481c9f0ed1f5a636fe
-      - git+https://github.com/Aloriosa/pogema-toolbox.git@8cc83f3feafc2e3d329844be20fc2d4470722612
+      - git+https://github.com/TheFlowDEV/pogema-srmt@551170c2fc5b94907a434f92ab3c9509e2ed00bd
+      - git+https://github.com/TheFlowDEV/pogema-toolbox-srmt@8cc83f3feafc2e3d329844be20fc2d4470722612
       - portpicker==1.2.0
       - probscale==0.2.3
       - proglog==0.1.10
@@ -215,7 +216,7 @@ dependencies:
       - python-dateutil==2.9.0.post0
       - python-json-logger==2.0.7
       - pytz==2024.1
-      - pyyaml==5.3.1
+      - pyyaml==6.0.1
       - pyzmq==26.0.3
       - qtconsole==5.5.2
       - qtpy==2.4.1
@@ -234,7 +235,7 @@ dependencies:
       - s3transfer==0.10.2
       - sacred==0.8.0
       - safetensors==0.4.3
-      - git+https://github.com/Aloriosa/sample-factory.git@7389c023858b42dab21b50de1cb76481f1ae171d
+      - git+https://github.com/TheFlowDEV/sample-factory-srmt@62b51655f6d7a0951862c4d73bbbf5b9e304a259
       - scikit-learn==1.5.1
       - scipy==1.13.1
       - seaborn==0.13.2
@@ -292,4 +293,3 @@ dependencies:
       - wrapt==1.10.11
       - zict==3.0.0
       - zipp==3.19.2
-prefix: /home/miniconda3/envs/srmt_env

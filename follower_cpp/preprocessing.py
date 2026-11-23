@@ -7,8 +7,8 @@ class ProvideMapWrapper(gymnasium.Wrapper):
         global_obstacles = self.get_global_obstacles()
         global_agents_xy = self.get_global_agents_xy()
         for idx, obs in enumerate(observations):
-            obs['global_obstacles'] = global_obstacles
-            obs['global_agent_xy'] = global_agents_xy[idx]
+            obs["global_obstacles"] = global_obstacles
+            obs["global_agent_xy"] = global_agents_xy[idx]
         return observations, infos
 
 
