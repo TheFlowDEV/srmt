@@ -1,3 +1,4 @@
+from collections import defaultdict, deque
 from typing import Literal
 
 import torch
@@ -55,6 +56,7 @@ def activation_func(cfg: EncoderConfig) -> nn.Module:
         return nn.Mish(inplace=True)
     else:
         raise Exception("Unknown activation_func")
+
 
 class ResBlock(nn.Module):
     """
@@ -150,14 +152,48 @@ class ResnetEncoder(Encoder):
             self.mem_out_size = self.encoder_cfg.hidden_size
         """
         log.debug("Convolutional layer output size: %r", self.conv_head_out_size)
+        self.use_action_feedback = (
+                    hasattr(obs_space, "spaces") and "action_feedback" in obs_space.spaces
+                )
+        if self.use_action_feedback:
+            fb_dim = obs_space["action_feedback"].shape[0]
+            self.feedback_proj = nn.Linear(fb_dim, self.encoder_out_size)
+        self.use_goal_dist = (
+            hasattr(obs_space, "spaces") and "goal_dist" in obs_space.spaces
+        )
+        if self.use_goal_dist:
+            self.goal_dist_proj = nn.Linear(
+                obs_space["goal_dist"].shape[0], self.encoder_out_size
+            )
+
+        self.use_sector_comm = (
+            hasattr(obs_space, "spaces") and "radio_xy" in obs_space.spaces
+        )
+        self.radio_xy_dim = obs_space["radio_xy"].shape[0] if self.use_sector_comm else 0
+
+        prepro = getattr(cfg, "preprocessing", {}) or {}
+        expected_sector = (
+            prepro.get("include_sector_comm", False)
+            if isinstance(prepro, dict)
+            else getattr(prepro, "include_sector_comm", False)
+        )
+        expected_rpe = (
+            prepro.get("include_rpe_comm", False)
+            if isinstance(prepro, dict)
+            else getattr(prepro, "include_rpe_comm", False)
+        )
+        if (expected_sector or expected_rpe) and not self.use_sector_comm:
+            raise RuntimeError(
+                "include_sector_comm/include_rpe_comm=True, но 'radio_xy' нет в obs_space!"
+            )
         # log.debug('Mem layer output size: %r', self.mem_out_size)
 
     def get_out_size(self) -> int:
-        return self.encoder_out_size
+        return self.encoder_out_size + self.radio_xy_dim
 
-    def forward(self, x):
+    def forward(self, obs_dict):
         # print(f"resnet obs {x['obs'].shape}")
-        x = x["obs"]
+        x = obs_dict["obs"]
         x = self.conv_head(x)
         # print(f"conv {x.shape}")
         x = x.contiguous().view(-1, self.conv_head_out_size)
@@ -174,6 +210,13 @@ class ResnetEncoder(Encoder):
             return (x, mem)
         else:
         """
+        if self.use_action_feedback:
+            x = x + self.feedback_proj(obs_dict["action_feedback"])
+
+        if self.use_goal_dist:
+            x = x + self.goal_dist_proj(obs_dict["goal_dist"])
+        if self.use_sector_comm:
+            x = torch.cat([x, obs_dict["radio_xy"]], dim=-1)
         # print(f"encoder out {x.shape}")
         return x
 
@@ -192,10 +235,31 @@ class CoreConfig(BaseModel):
     core_hidden_size: int = 512
     max_position_embeddings: int = 16384
     add_cross_attention: bool = True
+    attn_pdrop: float = 0.0
+    resid_pdrop: float = 0.0
+    sync_comm: bool = False
 
 
-idx = 0
-global_train_init = False
+
+
+class BidirectionalSelfAttention(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.attention = nn.MultiheadAttention(
+            config.hidden_size,
+            config.num_attention_heads,
+            dropout=config.attn_pdrop,
+            batch_first=True,
+        )
+        self.dropout = nn.Dropout(config.resid_pdrop)
+
+    def forward(self, hidden_states, **_unused_kwargs):
+        attended, _ = self.attention(
+            hidden_states, hidden_states, hidden_states, need_weights=False
+        )
+        return self.dropout(attended), None
+
+
 class TransformerCore(ModelCore):
     def __init__(self, cfg: Config, input_size: int):
         super().__init__(cfg)
@@ -207,11 +271,12 @@ class TransformerCore(ModelCore):
         self.rate_memory = cfg.rate_memory
         self.use_global_memory = cfg.use_global_memory
         self.mem_recurrence = bool(cfg.mem_recurrence != -1)
-
         self.layer_size = self.core_cfg.core_hidden_size
+
+
         if self.mem_recurrence:
-            initial_hidden_values = torch.zeros(
-                (self.layer_size)
+            initial_hidden_values = (
+                torch.randn(self.layer_size) * 0.1
             )  # torch.normal(0, 1, size=(self.layer_size,)) #
             self.initial_agent_memory = torch.nn.Parameter(
                 initial_hidden_values, requires_grad=True
@@ -239,8 +304,25 @@ class TransformerCore(ModelCore):
         self.mask = torch.nn.Transformer().generate_square_subsequent_mask(cfg.rollout + 3)# 
         """
 
-        # for bottlenecks
+        self.sync_comm = self.core_cfg.sync_comm
+
+        # Перед созданием GPT2Config обязательно убираем custom параметры
+        core_cfg_copy.pop("sync_comm", None)
         core_cfg_copy["hidden_size"] = core_cfg_copy.pop("core_hidden_size")
+        core_cfg_copy["attn_pdrop"] = self.core_cfg.attn_pdrop
+        core_cfg_copy["resid_pdrop"] = self.core_cfg.resid_pdrop
+
+        if self.sync_comm:
+            phase1_cfg_copy = core_cfg_copy.copy()
+            phase1_cfg_copy["add_cross_attention"] = False
+            phase1_config = GPT2Config(**phase1_cfg_copy)
+            self.phase1_block = GPT2Block(phase1_config, layer_idx=0)
+            self.phase1_block.attn = BidirectionalSelfAttention(phase1_config)
+            self.intent_ln = nn.LayerNorm(self.layer_size * 2)
+            self.intent_proj = nn.Linear(self.layer_size * 2, self.layer_size)
+        else:
+            self.phase1_block = None
+
         block_config = GPT2Config(**core_cfg_copy)
         self.core_transformer = nn.ModuleList(
             [
@@ -248,6 +330,8 @@ class TransformerCore(ModelCore):
                 for i in range(cfg.num_transformer_layers)
             ]
         )
+        for block in self.core_transformer:
+            block.attn = BidirectionalSelfAttention(block_config)
 
         self.wpe = nn.Embedding(
             core_cfg_copy["max_position_embeddings"], self.layer_size
@@ -256,9 +340,166 @@ class TransformerCore(ModelCore):
         self.out_proj = torch.nn.Linear(self.layer_size, self.layer_size)
         self.state_proj = torch.nn.Linear(self.layer_size, self.layer_size)
         self.ln_f = nn.LayerNorm(self.layer_size, eps=1e-5)
+        prepro = getattr(cfg, "preprocessing", {}) or {}
+        if isinstance(prepro, dict):
+            self.use_sector_comm = bool(prepro.get("include_sector_comm", False))
+            self.use_rpe_comm = bool(prepro.get("include_rpe_comm", False))
+            self.near_radius = int(prepro.get("near_radius", 3))
+        else:
+            self.use_sector_comm = bool(getattr(prepro, "include_sector_comm", False))
+            self.use_rpe_comm = bool(getattr(prepro, "include_rpe_comm", False))
+            self.near_radius = int(getattr(prepro, "near_radius", 3))
+
+        if self.use_sector_comm and self.use_rpe_comm:
+            raise ValueError(
+                "Нельзя одновременно включить include_sector_comm и include_rpe_comm."
+            )
+
+        self.radio_xy_dim = 2 if (self.use_sector_comm or self.use_rpe_comm) else 0
+        obs_input_size = input_size - self.radio_xy_dim
+
+        self.in_proj = (
+            nn.Identity()
+            if obs_input_size == self.layer_size
+            else nn.Linear(obs_input_size, self.layer_size)
+        )
+
+        # 2. Маркеры принадлежности в Shared Memory
+        self.mem_ln = nn.LayerNorm(self.layer_size)
+        if self.use_rpe_comm:
+            # Непрерывное 2D RPE: [tanh(dx/4), tanh(dy/4), ux, uy, 1/(1+cheb), is_self]
+            self.rpe_embed = nn.Sequential(
+                nn.Linear(6, self.layer_size),
+                nn.GELU(),
+                nn.Linear(self.layer_size, self.layer_size),
+            )
+            nn.init.normal_(self.rpe_embed[-1].weight, std=0.05)
+            nn.init.zeros_(self.rpe_embed[-1].bias)
+
+            self.rpe_attn_bias = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(6, 32),
+                        nn.GELU(),
+                        nn.Linear(32, self.core_cfg.num_attention_heads),
+                    )
+                    for _ in range(cfg.num_transformer_layers)
+                ]
+            )
+            for head_mlp in self.rpe_attn_bias:
+                nn.init.zeros_(head_mlp[-1].weight)
+                nn.init.zeros_(head_mlp[-1].bias)
+        elif self.use_sector_comm:
+            # 0:NW, 1:N, 2:NE, 3:W, 4:self, 5:E, 6:SW, 7:S, 8:SE, 9:far
+            self.sector_embed = nn.Embedding(10, self.layer_size)
+            nn.init.normal_(self.sector_embed.weight, std=0.2)
+        else:
+            self.self_embed = nn.Parameter(torch.randn(1, 1, self.layer_size) * 0.2)
+            self.other_embed = nn.Parameter(torch.randn(1, 1, self.layer_size) * 0.2)
+        self.mem_token_embed = nn.Parameter(torch.randn(1, 1, self.layer_size) * 0.02)
 
     def get_out_size(self) -> int:
         return self.core_cfg.core_hidden_size
+
+    def _gather_global_memory(
+        self,
+        state: torch.Tensor,
+        metadata: torch.Tensor,
+        global_state_indices: torch.Tensor = None,
+        num_agents: int | None = None,
+    ):
+        """
+        Векторизованный сбор Shared Memory напарников по команде.
+        state: (B, layer_size)
+        metadata: (B, >=3) -> [env_id, agent_id, step, active_0, active_1, ...]
+        """
+        B = state.size(0)
+        device = state.device
+        num_agents = self.num_agents if num_agents is None else num_agents
+
+        # Буфер состояния с фиктивным нулевым вектором на позиции B для неактивных/паддинг слотов
+        # state_padded: (B + 1, layer_size)
+        pad_idx = B
+        state_padded = torch.cat([state, state.new_zeros(1, self.layer_size)], dim=0)
+
+        # Если индексы уже закэшированы, собираем всё за 1 операцию индексации:
+        if global_state_indices is not None:
+            # Защита от выхода за границы
+            safe_indices = torch.clamp(global_state_indices, 0, pad_idx)
+            global_memory_batch = state_padded[safe_indices]
+            return global_memory_batch, global_state_indices
+
+        # Если метаданных нет (например, одиночный тест или фиктивный прогон)
+        if metadata is None or metadata.numel() == 0:
+            dummy_indices = torch.full(
+                (B, num_agents), pad_idx, dtype=torch.long, device=device
+            )
+            global_memory_batch = state_padded[dummy_indices]
+            return global_memory_batch, dummy_indices
+
+        env_ids = metadata[:, 0].long()
+        agent_ids = metadata[:, 1].long()
+        steps = metadata[:, 2].long()
+
+        # Валидность строки: исключаем паддинг батча Sample Factory (где env < 0 или step < 0)
+        valid_mask = (
+            (env_ids >= 0)
+            & (agent_ids >= 0)
+            & (steps >= 0)
+            & (agent_ids < num_agents)
+        )
+
+        if metadata.shape[1] > 3:
+            # Проверяем флаг активности конкретно этого агента
+            agent_active = torch.gather(
+                metadata[:, 3 : 3 + num_agents] > 0,
+                dim=1,
+                index=torch.clamp(agent_ids, 0, num_agents - 1).unsqueeze(1),
+            ).squeeze(1)
+            valid_mask = valid_mask & agent_active
+
+        # Уникальный 64-битный хэш для пары (env_id, step)
+        # Битовый сдвиг исключает коллизии между разными окружениями и шагами
+        pair_keys = (env_ids.to(torch.int64) << 32) | (
+            steps.to(torch.int64) & 0xFFFFFFFF
+        )
+        # Для невалидных строк ставим заведомо отдельный ключ
+        pair_keys = torch.where(
+            valid_mask, pair_keys, torch.tensor(-1, dtype=torch.int64, device=device)
+        )
+
+        # Находим уникальные временные точки всех команд за O(B)
+        unique_keys, inverse_indices = torch.unique(pair_keys, return_inverse=True)
+        num_groups = unique_keys.size(0)
+
+        # Таблица соответствия: (Группа, Слот_Агента) -> Индекс в батче B
+        group_table = torch.full(
+            (num_groups, num_agents),
+            fill_value=pad_idx,
+            dtype=torch.long,
+            device=device,
+        )
+
+        # Заполняем таблицу только валидными агентами
+        valid_indices = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+        if valid_indices.numel() > 0:
+            valid_groups = inverse_indices[valid_indices]
+            valid_agents = agent_ids[valid_indices]
+            group_table[valid_groups, valid_agents] = valid_indices
+
+        # Каждому сэмплу достаем индексы всех членов его команды в этот момент
+        global_state_indices = group_table[inverse_indices]
+
+        # Для паддинг-строк батча принудительно зануляем все слоты
+        global_state_indices = torch.where(
+            valid_mask.unsqueeze(1),
+            global_state_indices,
+            torch.tensor(pad_idx, dtype=torch.long, device=device),
+        )
+
+        # Извлекаем финальный батч (B, num_agents, layer_size)
+        global_memory_batch = state_padded[global_state_indices]
+        return global_memory_batch, global_state_indices
 
     def forward(
         self,
@@ -274,219 +515,275 @@ class TransformerCore(ModelCore):
         global_state_indices=None,
         custom_num_agents=None,
     ):
-        if custom_num_agents is not None:
-            self.num_agents = custom_num_agents
+        num_agents = (
+            custom_num_agents if custom_num_agents is not None else self.num_agents
+        )
+        batch_size = head_output.size(0)
+        device = head_output.device
 
-        global idx
-        global global_train_init
-        inp = head_output
+        # 1. Приводим выход энкодера (например, 128) к скрытому размеру трансформера (512)
+        if self.radio_xy_dim > 0:
+            obs_feat = head_output[:, :-self.radio_xy_dim]
+            agent_pos = head_output[:, -self.radio_xy_dim:]
+        else:
+            obs_feat = head_output
+            agent_pos = None
 
-        if (
-            history_seq is not None
-        ):  # (bs, seq_len * h_dim * num_agents) # lays everything flattened for the first agent, then for the second etc.
-            # i want the unflattened version to be (num_agents, bs, seq_len, h_dim)
-            history_seq = history_seq.unflatten(
-                dim=1, sizes=(-1, self.core_cfg.core_hidden_size)
-            )
-        initial_mem = False
+        inp = self.in_proj(obs_feat)
+
+        # 2. Инициализация и построчный сброс памяти (БЕЗ синхронизации с CPU)
+        is_zero_row = torch.zeros((batch_size, 1), dtype=torch.bool, device=device)
         if self.use_memory:
-            if self.mem_recurrence and (not torch.sum(agent_memory.abs()).is_nonzero()):
-                batch_size = head_output.shape[0]
-
-                state = self.initial_agent_memory[:]
-                state = state.unsqueeze(0).expand(batch_size, -1)
-
-                initial_mem = True
+            if agent_memory is None:
+                state = self.initial_agent_memory.unsqueeze(0).expand(batch_size, -1)
+                is_zero_row.fill_(True)
+            elif self.mem_recurrence:
+                is_zero_row = agent_memory.abs().sum(dim=-1, keepdim=True) < 1e-6
+                init_state = self.initial_agent_memory.unsqueeze(0).expand(
+                    batch_size, -1
+                )
+                state = torch.where(is_zero_row, init_state, agent_memory)
             else:
                 state = agent_memory
         else:
             state = None
 
-        history_list = history_seq.split(1, dim=1)
-        history_list = [i.squeeze(1) for i in history_list]
-
+        # 3. Сборка последовательности токенов: [Память] + [История] + [Текущий шаг]
+        tokens = []
         if self.use_memory:
-            seq = torch.stack([state] + history_list + [inp, state], dim=1) # 
-        else:
-            seq = inp.unsqueeze(1)
-            seq = torch.cat([history_seq, seq], dim=1)
+            tokens.append(state.unsqueeze(1) + self.mem_token_embed)
 
-        def create_global_memory_batch(
-            state, env_agent_buffer_rollout_info, global_state_indices=None
-        ):
-            if global_state_indices is None:
-                env_idx = env_agent_buffer_rollout_info[:, 0]
-                agent_idx = env_agent_buffer_rollout_info[:, 1]
-                rollout_step = env_agent_buffer_rollout_info[:, 2]
+        seq_len_history = 0
+        if history_seq is not None and history_seq.size(1) > 0:
+            history_seq = history_seq.unflatten(dim=1, sizes=(-1, self.layer_size))
+            seq_len_history = history_seq.size(1)
+            hist_pos = torch.arange(
+                0, seq_len_history, dtype=torch.long, device=device
+            ).unsqueeze(0)
+            tokens.append(history_seq + self.wpe(hist_pos))
 
-                ear = env_agent_buffer_rollout_info[:, :3]
+        cur_pos = torch.tensor(
+            [seq_len_history], dtype=torch.long, device=device
+        ).unsqueeze(0)
+        tokens.append(inp.unsqueeze(1) + self.wpe(cur_pos))
+        seq = torch.cat(tokens, dim=1)
 
-                is_active_list = env_agent_buffer_rollout_info[:, 3:]
+        metadata = env_agent_buffer_rollout_info
+        if metadata is not None and metadata.numel() == 0:
+            metadata = None
 
-                batch_indices_global_mem = [None] * len(env_agent_buffer_rollout_info)
-                batch_indices_padding = torch.all(
-                    env_agent_buffer_rollout_info <= 0, dim=1
-                ).nonzero(as_tuple=True)[0]
-                global_state_indices = [None] * len(env_agent_buffer_rollout_info)
-                for i in batch_indices_padding:
-                    batch_indices_global_mem[i] = torch.stack(
-                        [torch.zeros_like(state[0]).to(state.device)] * self.num_agents
-                    )
-                actual_indices = [
-                    i
-                    for i in range(len(env_agent_buffer_rollout_info))
-                    if i not in batch_indices_padding
-                ]
-                while len(actual_indices) > 0:
-                    idx = actual_indices[0]
-                    env = env_idx[idx]
-                    step = rollout_step[idx]
-                    active_agents_ids = is_active_list[idx].nonzero(as_tuple=True)[0]
-
-                    active_agents_batch_indices = []
-                    team_batch_indices = []
-                    team_global_mem = []
-                    for agent in range(self.num_agents):
-                        if agent in active_agents_ids:
-                            zz = torch.all(
-                                ear[idx:]
-                                == torch.tensor([env, agent, step]).to(ear.device),
-                                dim=1,
-                            ).nonzero(as_tuple=True)[0]
-                            if len(zz) < 1:
-                                print(
-                                    f"looking {[env,agent,step]} in {ear[:]}, {ear.shape}"
-                                )
-                                assert False
-
-                            else:
-                                curr_agent_batch_index = idx + zz.min()
-                                active_agents_batch_indices.append(
-                                    curr_agent_batch_index
-                                )  # [0]
-                                team_batch_indices.append(curr_agent_batch_index)
-                                team_global_mem.append(
-                                    state[curr_agent_batch_index]
-                                )  # [0]
-                        else:
-                            team_global_mem.append(
-                                torch.zeros_like(state[0]).to(state.device)
-                            )
-                            team_batch_indices.append(-1)
-                    team_global_mem = torch.stack(team_global_mem)
-                    assert len(active_agents_batch_indices) == len(
-                        set(active_agents_batch_indices)
-                    ), f"indices are repeating: idx {idx}, indices {active_agents_batch_indices}"
-                    assert (
-                        -1 not in team_batch_indices
-                    ), f"team_batch_indices not full {team_batch_indices}"
-                    for i in active_agents_batch_indices:
-                        assert (
-                            i in actual_indices
-                        ), f"i = {i} from {active_agents_batch_indices} not in actual_indices {actual_indices}, curr idx {idx}, {env_agent_buffer_rollout_info[:idx+3]}, batch_indices_padding {batch_indices_padding}"
-
-                        batch_indices_global_mem[i] = team_global_mem
-                        global_state_indices[i] = torch.stack(team_batch_indices)
-                        actual_indices.remove(i)
-
-                assert (
-                    None not in batch_indices_global_mem
-                ), f"batch_indices_global_mem has nones {batch_indices_global_mem}"
-                assert (
-                    None not in global_state_indices
-                ), f"global_state_indices has nones {global_state_indices}"
-                global_memory_batch = torch.stack(batch_indices_global_mem, dim=0).to(
-                    state.device
-                )
-
+        # Фаза 1 (при sync_comm=True): формируем намерение/сообщение на текущем такте t
+        intent = None
+        if self.sync_comm:
+            phase1_out = self.phase1_block(seq)
+            seq = phase1_out[0] if isinstance(phase1_out, tuple) else phase1_out
+            if self.use_memory:
+                intent_in = torch.cat([seq[:, 0, :], seq[:, -1, :]], dim=-1)
             else:
-                global_memory_batch = torch.stack(
-                    [state[i] for i in global_state_indices], dim=0
-                ).to(state.device)
-
-            assert (
-                global_memory_batch.shape[0] == env_agent_buffer_rollout_info.shape[0]
-            ), "global memory batch is not fully done"
-            return global_memory_batch, global_state_indices
+                intent_in = torch.cat([seq[:, -1, :], seq[:, -1, :]], dim=-1)
+            intent = self.intent_proj(self.intent_ln(intent_in))
 
         global_memory_batch = None
+        raw_sync_global = None
+        cross_mask = None
+        rel_feats = None
+        allowed = None
+        mask_val = None
+
         if self.use_global_memory:
-            if values_only:
-                global_memory_batch = global_memory.unflatten(
-                    dim=1, sizes=(-1, self.core_cfg.core_hidden_size)
-                ).contiguous()
-            else:
-                if initial_mem:
-                    assert (
-                        state is not None
-                    ), "state is None but calling global_memory_batch_creation"
-                    assert (
-                        global_state_indices is None
-                    ), "initial mem but global_state_indices is not None"
+            if self.sync_comm:
+                if metadata is not None:
                     global_memory_batch, global_state_indices = (
-                        create_global_memory_batch(
-                            state,
-                            env_agent_buffer_rollout_info,
-                            global_state_indices=global_state_indices,
+                        self._gather_global_memory(
+                            intent, metadata, num_agents=num_agents
                         )
                     )
-
+                elif global_memory is not None:
+                    global_memory_batch = global_memory.unflatten(
+                        1, (num_agents, self.layer_size)
+                    )
+                else:
+                    global_memory_batch = inp.new_zeros(
+                        batch_size, num_agents, self.layer_size
+                    )
+                raw_sync_global = global_memory_batch
+            else:
+                # Прежняя логика без sync_comm
+                if global_memory is None:
+                    if not values_only and state is not None:
+                        global_memory_batch, global_state_indices = (
+                            self._gather_global_memory(
+                                state, metadata, num_agents=num_agents
+                            )
+                        )
+                    else:
+                        global_memory_batch = inp.new_zeros(
+                            batch_size, num_agents, self.layer_size
+                        )
                 else:
                     global_memory_batch = global_memory.unflatten(
-                        dim=1, sizes=(-1, self.core_cfg.core_hidden_size)
+                        1, (num_agents, self.layer_size)
                     )
+                    if not values_only and state is not None and is_zero_row.any():
+                        fresh_global, global_state_indices = self._gather_global_memory(
+                            state, metadata, num_agents=num_agents
+                        )
+                        global_memory_batch = torch.where(
+                            is_zero_row.unsqueeze(-1), fresh_global, global_memory_batch
+                        )
 
-            position_ids = torch.arange(
-                0, global_memory_batch.size(1), dtype=torch.long
-            ).to(global_memory_batch.device)
-            position_ids = position_ids.unsqueeze(0)
-            position_embeds = self.wpe(position_ids)
-            global_memory_batch = global_memory_batch + position_embeds
+            present = (
+                global_state_indices < batch_size
+                if global_state_indices is not None
+                else None
+            )
 
-        # for T-mazes
-        """
-        residual = seq 
-        attn_output, _ = self.attention(seq, seq, seq, attn_mask=self.mask.to(seq.device))
-        attn_output = attn_output + residual
-        if self.use_global_memory:
-            residual = attn_output
-            attn_output, _ = self.cross_attention(query=attn_output,
-                                                  key=global_memory_batch, 
-                                                  value=global_memory_batch
-                                                  )
-            attn_output = attn_output + residual
-        """
-        # for bottlenecks
-        for block in self.core_transformer:
-            outputs = block(seq, encoder_hidden_states=global_memory_batch)
-            seq = outputs[0]
-        attn_output = seq
+            slots = torch.arange(num_agents, device=device)
+            if metadata is None:
+                agent_ids = torch.arange(batch_size, device=device) % num_agents
+            else:
+                agent_ids = metadata[:, 1].long()
 
-        attn_output = self.ln_f(attn_output)
+            # Роли: "Я" vs "Напарник"
+            is_self = (slots == agent_ids[:, None])  # (B, N)
 
-        if self.use_memory:
-            attended_inp = attn_output[:, -2, :]
-            attended_state = attn_output[:, -1, :]
-            new_state = self.state_proj(attended_state)
-        else:
-            attended_inp = attn_output[:, -1, :]
-            new_state = head_output
+            if self.use_rpe_comm:
+                if agent_pos is not None and global_state_indices is not None:
+                    pos_padded = torch.cat(
+                        [agent_pos, agent_pos.new_zeros(1, 2)], dim=0
+                    )
+                    safe_idx = torch.clamp(global_state_indices, 0, batch_size)
+                    team_pos = pos_padded[safe_idx]  # (B, N, 2)
 
+                    diff = team_pos - agent_pos.unsqueeze(1)
+                    dx = diff[..., 0]
+                    dy = diff[..., 1]
+                    euclid = torch.sqrt(dx * dx + dy * dy + 1e-6)
+                    chebyshev = torch.maximum(dx.abs(), dy.abs())
+
+                    ux = torch.where(is_self, torch.zeros_like(dx), dx / euclid)
+                    uy = torch.where(is_self, torch.zeros_like(dy), dy / euclid)
+                    inv_d = 1.0 / (1.0 + chebyshev)
+                    rel_feats = torch.stack(
+                        [
+                            torch.tanh(dx / 4.0),
+                            torch.tanh(dy / 4.0),
+                            ux,
+                            uy,
+                            inv_d,
+                            is_self.to(dx.dtype),
+                        ],
+                        dim=-1,
+                    )
+                    if present is not None:
+                        rel_feats = rel_feats.masked_fill(~present.unsqueeze(-1), 0.0)
+                else:
+                    rel_feats = inp.new_zeros(batch_size, num_agents, 6)
+                    rel_feats[..., 5] = is_self.to(inp.dtype)
+                roles = self.rpe_embed(rel_feats)
+            elif self.use_sector_comm:
+                if agent_pos is not None and global_state_indices is not None:
+                    pos_padded = torch.cat(
+                        [agent_pos, agent_pos.new_zeros(1, 2)], dim=0
+                    )
+                    safe_idx = torch.clamp(global_state_indices, 0, batch_size)
+                    team_pos = pos_padded[safe_idx]  # (B, N, 2)
+
+                    diff = (team_pos - agent_pos.unsqueeze(1)).round()
+                    sx = torch.sign(diff[..., 0]).long()  # -1:N, 0, +1:S
+                    sy = torch.sign(diff[..., 1]).long()  # -1:W, 0, +1:E
+                    sector_id = (sx + 1) * 3 + (sy + 1)   # 0..8
+
+                    chebyshev = torch.maximum(diff[..., 0].abs(), diff[..., 1].abs())
+                    sector_id = torch.where(
+                        (chebyshev > self.near_radius) | ~present,
+                        torch.full_like(sector_id, 9),
+                        sector_id,
+                    )
+                    sector_id = torch.where(
+                        is_self,
+                        torch.full_like(sector_id, 4),
+                        sector_id,
+                    )
+                else:
+                    sector_id = torch.where(
+                        is_self,
+                        torch.full((batch_size, num_agents), 4, dtype=torch.long, device=device),
+                        torch.full((batch_size, num_agents), 9, dtype=torch.long, device=device),
+                    )
+                roles = self.sector_embed(sector_id)
+            else:
+                roles = torch.where(
+                    is_self.unsqueeze(-1), self.self_embed, self.other_embed
+                )
+
+            global_memory_batch = self.mem_ln(global_memory_batch + roles)
+
+            if metadata is not None and metadata.shape[1] >= 3 + num_agents:
+                active = metadata[:, 3 : 3 + num_agents] > 0
+            else:
+                active = torch.ones(
+                    (batch_size, num_agents), dtype=torch.bool, device=device
+                )
+
+            if present is not None:
+                active = active & present
+
+            allowed = active | (~active.any(dim=1, keepdim=True) & (slots == 0))
+            global_memory_batch = global_memory_batch.masked_fill(
+                ~allowed.unsqueeze(-1), 0.0
+            )
+            mask_val = torch.tensor(-1e4, dtype=seq.dtype, device=device)
+            cross_mask = torch.where(
+                allowed, torch.tensor(0.0, dtype=seq.dtype, device=device), mask_val
+            )[:, None, None, :]
+
+        # Фаза 2: cross-attention на свежий global_memory_batch + финальное решение
+        for layer_idx, block in enumerate(self.core_transformer):
+            layer_cross_mask = cross_mask
+            if self.use_global_memory and self.use_rpe_comm and rel_feats is not None:
+                # (B, N, H_heads) -> (B, H_heads, 1, N)
+                attn_bias = (
+                    self.rpe_attn_bias[layer_idx](rel_feats)
+                    .permute(0, 2, 1)
+                    .unsqueeze(2)
+                    .to(seq.dtype)
+                )
+                layer_cross_mask = torch.where(
+                    allowed[:, None, None, :], attn_bias, mask_val
+                )
+            outputs = block(
+                seq,
+                encoder_hidden_states=global_memory_batch,
+                encoder_attention_mask=layer_cross_mask,
+            )
+            seq = outputs[0] if isinstance(outputs, tuple) else outputs
+
+        attn_output = self.ln_f(seq)
+
+        attended_inp = attn_output[:, -1, :]
         out = self.out_proj(attended_inp)
 
+        if self.use_memory:
+            attended_state = attn_output[:, 0, :]
+            new_state = self.state_proj(attended_state)
+        else:
+            new_state = inp
+
         new_history_seq = None
-        if history_seq is not None:
+        if history_seq is not None and seq_len_history > 0:
             new_history_seq = torch.cat([history_seq[:, 1:], inp.unsqueeze(1)], dim=1)
             new_history_seq = new_history_seq.flatten(start_dim=1)
 
         if self.use_global_memory:
             if values_only:
                 new_global_memory = global_memory
+            elif self.sync_comm:
+                # Буферу Sample Factory отдаём сырые векторы без лишнего gather и без висячего графа
+                new_global_memory = raw_sync_global.detach().flatten(start_dim=1)
             else:
-                new_global_memory, global_state_indices = create_global_memory_batch(
-                    new_state,
-                    env_agent_buffer_rollout_info,
-                    global_state_indices=global_state_indices,
+                new_global_memory, global_state_indices = self._gather_global_memory(
+                    new_state, metadata, num_agents=num_agents
                 )
                 new_global_memory = new_global_memory.flatten(start_dim=1)
         else:

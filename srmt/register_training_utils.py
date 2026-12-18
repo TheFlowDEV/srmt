@@ -1,6 +1,9 @@
+from copy import copy
+
 from srmt.model import ResnetEncoder, TransformerCore
 
 from sample_factory.algo.utils.context import global_model_factory
+from sample_factory.model.actor_critic import default_make_actor_critic_func
 from sample_factory.utils.typing import ObsSpace
 from sample_factory.model.encoder import Encoder, MultiInputEncoder
 from sample_factory.model.core import ModelCore
@@ -47,6 +50,8 @@ def make_custom_encoder(cfg: Config, obs_space: ObsSpace) -> Encoder:
     # print(f"\n\n\nenvoder cfg {cfg.env}, {cfg.env == 'PogemaTMaze-v0' }")
 
     if cfg.env == "PogemaTMaze-v0":
+        if getattr(cfg, "preprocessing", {}).get("agent_tag_bits", 0):
+            raise ValueError("Agent tags require a POGEMA environment with spatial agent observations")
         return MultiInputEncoder(cfg, obs_space)
     return ResnetEncoder(cfg, obs_space)
 
@@ -54,6 +59,17 @@ def make_custom_encoder(cfg: Config, obs_space: ObsSpace) -> Encoder:
 def make_custom_core(cfg: Config, input_size: int) -> ModelCore:
     """Factory function as required by the API."""
     return TransformerCore(cfg, input_size)
+
+
+def make_actor_critic(cfg, obs_space, action_space):
+    if "self_tag" in obs_space.spaces and cfg.normalize_input:
+        # A sender's radio ID must be identical across batches and at inference.
+        cfg = copy(cfg)
+        keys = cfg.normalize_input_keys
+        if keys is None:
+            keys = obs_space.spaces
+        cfg.normalize_input_keys = [key for key in keys if key != "self_tag"]
+    return default_make_actor_critic_func(cfg, obs_space, action_space)
 
 
 def patch_actor_critic():
@@ -81,6 +97,7 @@ def patch_actor_critic():
 
 def register_custom_model():
     patch_actor_critic()
+    global_model_factory().register_actor_critic_factory(make_actor_critic)
     global_model_factory().register_encoder_factory(make_custom_encoder)
 
 
