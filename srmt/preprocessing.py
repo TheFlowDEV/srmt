@@ -26,6 +26,7 @@ class PreprocessorConfig(PlannerConfig):
     teammate_finish_bonus: float = 0.0
     include_sector_comm: bool = False
     near_radius: int = 3
+    sector_rings: int = Field(default=1, ge=1, le=2)
     include_dist_to_goal: bool = False
     alpha = 1.0
 

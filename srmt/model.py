@@ -339,9 +339,14 @@ class TransformerCore(ModelCore):
         if isinstance(prepro, dict):
             self.use_sector_comm = bool(prepro.get("include_sector_comm", False))
             self.near_radius = int(prepro.get("near_radius", 3))
+            self.sector_rings = int(prepro.get("sector_rings", 1))
         else:
             self.use_sector_comm = bool(getattr(prepro, "include_sector_comm", False))
             self.near_radius = int(getattr(prepro, "near_radius", 3))
+            self.sector_rings = int(getattr(prepro, "sector_rings", 1))
+
+        if self.sector_rings not in (1, 2):
+            raise ValueError(f"sector_rings должен быть 1 или 2, получено: {self.sector_rings}")
 
         self.radio_xy_dim = 2 if self.use_sector_comm else 0
         obs_input_size = input_size - self.radio_xy_dim
@@ -355,8 +360,10 @@ class TransformerCore(ModelCore):
         # 2. Маркеры принадлежности в Shared Memory
         self.mem_ln = nn.LayerNorm(self.layer_size)
         if self.use_sector_comm:
-            # 0:NW, 1:N, 2:NE, 3:W, 4:self, 5:E, 6:SW, 7:S, 8:SE, 9:far
-            self.sector_embed = nn.Embedding(10, self.layer_size)
+            # sector_rings=1 (10 тегов): 0..8 направления (4=self), 9=far
+            # sector_rings=2 (18 тегов): 0..8 в упор d==1 (4=self), 9=far, 10..17 кольцо 2<=d<=near_radius
+            num_sector_tokens = 18 if self.sector_rings == 2 else 10
+            self.sector_embed = nn.Embedding(num_sector_tokens, self.layer_size)
             nn.init.normal_(self.sector_embed.weight, std=0.2)
         else:
             self.self_embed = nn.Parameter(torch.randn(1, 1, self.layer_size) * 0.2)
@@ -623,6 +630,13 @@ class TransformerCore(ModelCore):
                     sector_id = (sx + 1) * 3 + (sy + 1)   # 0..8
 
                     chebyshev = torch.maximum(diff[..., 0].abs(), diff[..., 1].abs())
+                    if self.sector_rings == 2:
+                        ring2_id = 10 + sector_id - (sector_id > 4).long()
+                        sector_id = torch.where(
+                            (chebyshev >= 2) & (chebyshev <= self.near_radius),
+                            ring2_id,
+                            sector_id,
+                        )
                     sector_id = torch.where(
                         (chebyshev > self.near_radius) | ~present,
                         torch.full_like(sector_id, 9),
