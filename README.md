@@ -12,15 +12,11 @@
 - **Синхронный обмен (`_gather_global_memory`):** векторизованный сбор `intent_t` всех агентов команды на текущем шаге `t` по 64-битному ключу `(env_id, step)`.
 - **Фаза 2 (`core_transformer`):** слои `GPT2Block` с `BidirectionalSelfAttention` + `CrossAttention` по свежим `intent_t` команды и защитной маской `active & present` (отсутствующие/неактивные слоты гарантированно маскируются).
 
-### 2. Пространственная адресация в общей памяти (решение проблемы сопоставления)
-В оригинальном SRMT глобальная память не имеет пространственной привязки (permutation-invariant «мешок» векторов), из-за чего на симметричных складах агенту сложно сопоставить видимого соседа в окне `9×9` со слотом памяти. Реализованы **два взаимоисключающих режима** (оба используют относительные координаты из `obs["radio_xy"]`):
-
-- **Дискретная секторная адресация (`--include_sector_comm=true`, `--near_radius=3`):**
-  - Каждому слоту команды назначается 1 из 10 обучаемых векторов `sector_embed`: 8 ближних направлений (`NW, N, NE, W, E, SW, S, SE` при расстоянии Чебышёва `≤ near_radius`), свой слот (`self`) и дальние агенты (`far`).
-- **Непрерывное 2D RPE + пространственный Attention Bias (`--include_rpe_comm=true`):**
-  - Убирает искусственный порог `near_radius`: для пары `(агент, сосед)` строится ограниченный 6D-вектор `[\tanh(\Delta x/4), \tanh(\Delta y/4), u_x, u_y, 1/(1+d_\infty), \mathbb{I}_{\text{self}}]`.
-  - `rpe_embed` (MLP `6 → D → D`) формирует непрерывный пространственный эмбеддинг в `K/V`.
-  - `rpe_attn_bias` (послойный MLP `6 → 32 → num_heads`, инициализирован нулями) добавляет обучаемый пространственный bias напрямую к логитам `CrossAttention` на каждом слое и каждой голове.
+### 2. Секторная пространственная адресация в общей памяти (`--include_sector_comm=true`)
+В оригинальном SRMT глобальная память не имеет пространственной привязки (permutation-invariant «мешок» векторов), из-за чего на симметричных складах агенту сложно сопоставить видимого соседа в окне `9×9` со слотом памяти.
+- Используются относительные координаты из `obs["radio_xy"]` и порог `--near_radius=3`.
+- Каждому слоту команды назначается 1 из 10 обучаемых векторов `sector_embed`: 8 ближних направлений (`NW, N, NE, W, E, SW, S, SE` при расстоянии Чебышёва `≤ near_radius`), свой слот (`self`) и дальние агенты (`far`).
+- Такое разделение позволяет слоям специализироваться естественно: первый слой (`L0`) фокусируется на локальных разъездах, второй (`L1`) сохраняет глобальный контекст для оценки ценности (критика).
 
 ### 3. Дополнительные признаки энкодера и reward shaping (`srmt/preprocessing.py`, `ResnetEncoder`)
 - `--include_action_feedback=true`: 7-мерный вектор (`one_hot(prev_action)` + флаги `was_blocked` и `did_move`), проецируется и суммируется с выходом ResNet.
@@ -55,11 +51,11 @@ conda activate srmt_env
 
 ## Примеры запуска
 
-### Обучение на складах (`warehouse8-*`, 8 агентов, `sync_comm` + `2D RPE`)
+### Обучение на складах (`warehouse8-*`, 8 агентов, `sync_comm` + `sector_comm`)
 ```bash
 python train.py \
   --env=PogemaBtlnck-v0 \
-  --experiment=srmt_rpe_8_agents_blended \
+  --experiment=srmt_sector_8_agents_blended \
   --restart_behavior=resume \
   --seed=42 \
   --num_agents=8 \
@@ -68,9 +64,9 @@ python train.py \
   --max_episode_steps=256 \
   --gamma=0.99 \
   --attn_core=true --core_memory=true --use_global_memory=true --use_rnn=false \
-  --num_transformer_layers=2 --network_input_radius=4 \
+  --num_transformer_layers=2 --network_input_radius=4 --near_radius=3 \
   --include_action_feedback=true --include_dist_to_goal=true \
-  --include_sector_comm=false --include_rpe_comm=true --sync_comm=true \
+  --include_sector_comm=true --sync_comm=true \
   --num_filters=32 --hidden_size=128 --core_hidden_size=128 --rnn_size=128 \
   --rollout=32 --recurrence=16 --mem_recurrence=16 \
   --batch_size=1024 --num_batches_per_epoch=4 --num_epochs=2 --shuffle_minibatches=true \
@@ -81,11 +77,10 @@ python train.py \
   --blocked_move_penalty=0.02 --teammate_finish_bonus=0.05 \
   --stats_avg=100 --save_best_metric=avg_throughput
 ```
-*(Для дискретного секторного варианта замените `--include_rpe_comm=false --include_sector_comm=true --near_radius=3`.)*
 
 ### Инференс и диагностика
 ```bash
-python example.py --ckpt=srmt_rpe_8_agents_blended --map_name=warehouse8-deep-racks-3x3 --num_agents=16 --deterministic
+python example.py --ckpt=srmt_sector_8_agents_blended --map_name=warehouse8-deep-racks-3x3 --num_agents=16 --deterministic
 python diag_sector.py --exp_dir=experiments/srmt_new_comm_architecture_8_agents_blended
 python probe_attn.py --ckpt=experiments/srmt_new_comm_architecture_8_agents_blended/checkpoint_p0/best_*.pth
 ```

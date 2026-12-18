@@ -25,7 +25,6 @@ class PreprocessorConfig(PlannerConfig):
     include_action_feedback: bool = False
     teammate_finish_bonus: float = 0.0
     include_sector_comm: bool = False
-    include_rpe_comm: bool = False
     near_radius: int = 3
     include_dist_to_goal: bool = False
     alpha = 1.0
@@ -136,20 +135,12 @@ class FollowerWrapper(ObservationWrapper):
         self._action_feedback = None
         self._prev_xy = None
 
-        if self._cfg.include_sector_comm and self._cfg.include_rpe_comm:
-            raise ValueError(
-                "Нельзя одновременно включить include_sector_comm и include_rpe_comm."
-            )
-        self._use_radio_xy = bool(
-            self._cfg.include_sector_comm or self._cfg.include_rpe_comm
-        )
-
         if self._cfg.include_action_feedback:
             self.observation_space = deepcopy(self.observation_space)
             self.observation_space["action_feedback"] = Box(
                 0.0, 1.0, shape=(self._feedback_dim,), dtype=np.float32
             )
-        if self._use_radio_xy:
+        if self._cfg.include_sector_comm:
             self.observation_space = deepcopy(self.observation_space)
             self.observation_space["radio_xy"] = Box(
                 -1e4, 1e4, shape=(2,), dtype=np.float32
@@ -209,7 +200,7 @@ class FollowerWrapper(ObservationWrapper):
 
         agents_xy = (
             self.env.get_agents_xy()
-            if (self._use_radio_xy or self._cfg.include_dist_to_goal)
+            if (self._cfg.include_sector_comm or self._cfg.include_dist_to_goal)
             else None
         )
         targets_xy = (
@@ -247,7 +238,7 @@ class FollowerWrapper(ObservationWrapper):
             if self._cfg.include_action_feedback:
                 obs["action_feedback"] = self._action_feedback[k].copy()
 
-            if self._use_radio_xy:
+            if self._cfg.include_sector_comm:
                 obs["radio_xy"] = np.asarray(agents_xy[k], dtype=np.float32)
 
             if self._cfg.include_dist_to_goal:

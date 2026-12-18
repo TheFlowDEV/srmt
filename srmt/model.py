@@ -177,14 +177,9 @@ class ResnetEncoder(Encoder):
             if isinstance(prepro, dict)
             else getattr(prepro, "include_sector_comm", False)
         )
-        expected_rpe = (
-            prepro.get("include_rpe_comm", False)
-            if isinstance(prepro, dict)
-            else getattr(prepro, "include_rpe_comm", False)
-        )
-        if (expected_sector or expected_rpe) and not self.use_sector_comm:
+        if expected_sector and not self.use_sector_comm:
             raise RuntimeError(
-                "include_sector_comm/include_rpe_comm=True, но 'radio_xy' нет в obs_space!"
+                "include_sector_comm=True, но 'radio_xy' нет в obs_space!"
             )
         # log.debug('Mem layer output size: %r', self.mem_out_size)
 
@@ -343,19 +338,12 @@ class TransformerCore(ModelCore):
         prepro = getattr(cfg, "preprocessing", {}) or {}
         if isinstance(prepro, dict):
             self.use_sector_comm = bool(prepro.get("include_sector_comm", False))
-            self.use_rpe_comm = bool(prepro.get("include_rpe_comm", False))
             self.near_radius = int(prepro.get("near_radius", 3))
         else:
             self.use_sector_comm = bool(getattr(prepro, "include_sector_comm", False))
-            self.use_rpe_comm = bool(getattr(prepro, "include_rpe_comm", False))
             self.near_radius = int(getattr(prepro, "near_radius", 3))
 
-        if self.use_sector_comm and self.use_rpe_comm:
-            raise ValueError(
-                "Нельзя одновременно включить include_sector_comm и include_rpe_comm."
-            )
-
-        self.radio_xy_dim = 2 if (self.use_sector_comm or self.use_rpe_comm) else 0
+        self.radio_xy_dim = 2 if self.use_sector_comm else 0
         obs_input_size = input_size - self.radio_xy_dim
 
         self.in_proj = (
@@ -366,30 +354,7 @@ class TransformerCore(ModelCore):
 
         # 2. Маркеры принадлежности в Shared Memory
         self.mem_ln = nn.LayerNorm(self.layer_size)
-        if self.use_rpe_comm:
-            # Непрерывное 2D RPE: [tanh(dx/4), tanh(dy/4), ux, uy, 1/(1+cheb), is_self]
-            self.rpe_embed = nn.Sequential(
-                nn.Linear(6, self.layer_size),
-                nn.GELU(),
-                nn.Linear(self.layer_size, self.layer_size),
-            )
-            nn.init.normal_(self.rpe_embed[-1].weight, std=0.05)
-            nn.init.zeros_(self.rpe_embed[-1].bias)
-
-            self.rpe_attn_bias = nn.ModuleList(
-                [
-                    nn.Sequential(
-                        nn.Linear(6, 32),
-                        nn.GELU(),
-                        nn.Linear(32, self.core_cfg.num_attention_heads),
-                    )
-                    for _ in range(cfg.num_transformer_layers)
-                ]
-            )
-            for head_mlp in self.rpe_attn_bias:
-                nn.init.zeros_(head_mlp[-1].weight)
-                nn.init.zeros_(head_mlp[-1].bias)
-        elif self.use_sector_comm:
+        if self.use_sector_comm:
             # 0:NW, 1:N, 2:NE, 3:W, 4:self, 5:E, 6:SW, 7:S, 8:SE, 9:far
             self.sector_embed = nn.Embedding(10, self.layer_size)
             nn.init.normal_(self.sector_embed.weight, std=0.2)
@@ -586,9 +551,6 @@ class TransformerCore(ModelCore):
         global_memory_batch = None
         raw_sync_global = None
         cross_mask = None
-        rel_feats = None
-        allowed = None
-        mask_val = None
 
         if self.use_global_memory:
             if self.sync_comm:
@@ -647,41 +609,7 @@ class TransformerCore(ModelCore):
             # Роли: "Я" vs "Напарник"
             is_self = (slots == agent_ids[:, None])  # (B, N)
 
-            if self.use_rpe_comm:
-                if agent_pos is not None and global_state_indices is not None:
-                    pos_padded = torch.cat(
-                        [agent_pos, agent_pos.new_zeros(1, 2)], dim=0
-                    )
-                    safe_idx = torch.clamp(global_state_indices, 0, batch_size)
-                    team_pos = pos_padded[safe_idx]  # (B, N, 2)
-
-                    diff = team_pos - agent_pos.unsqueeze(1)
-                    dx = diff[..., 0]
-                    dy = diff[..., 1]
-                    euclid = torch.sqrt(dx * dx + dy * dy + 1e-6)
-                    chebyshev = torch.maximum(dx.abs(), dy.abs())
-
-                    ux = torch.where(is_self, torch.zeros_like(dx), dx / euclid)
-                    uy = torch.where(is_self, torch.zeros_like(dy), dy / euclid)
-                    inv_d = 1.0 / (1.0 + chebyshev)
-                    rel_feats = torch.stack(
-                        [
-                            torch.tanh(dx / 4.0),
-                            torch.tanh(dy / 4.0),
-                            ux,
-                            uy,
-                            inv_d,
-                            is_self.to(dx.dtype),
-                        ],
-                        dim=-1,
-                    )
-                    if present is not None:
-                        rel_feats = rel_feats.masked_fill(~present.unsqueeze(-1), 0.0)
-                else:
-                    rel_feats = inp.new_zeros(batch_size, num_agents, 6)
-                    rel_feats[..., 5] = is_self.to(inp.dtype)
-                roles = self.rpe_embed(rel_feats)
-            elif self.use_sector_comm:
+            if self.use_sector_comm:
                 if agent_pos is not None and global_state_indices is not None:
                     pos_padded = torch.cat(
                         [agent_pos, agent_pos.new_zeros(1, 2)], dim=0
@@ -739,23 +667,11 @@ class TransformerCore(ModelCore):
             )[:, None, None, :]
 
         # Фаза 2: cross-attention на свежий global_memory_batch + финальное решение
-        for layer_idx, block in enumerate(self.core_transformer):
-            layer_cross_mask = cross_mask
-            if self.use_global_memory and self.use_rpe_comm and rel_feats is not None:
-                # (B, N, H_heads) -> (B, H_heads, 1, N)
-                attn_bias = (
-                    self.rpe_attn_bias[layer_idx](rel_feats)
-                    .permute(0, 2, 1)
-                    .unsqueeze(2)
-                    .to(seq.dtype)
-                )
-                layer_cross_mask = torch.where(
-                    allowed[:, None, None, :], attn_bias, mask_val
-                )
+        for block in self.core_transformer:
             outputs = block(
                 seq,
                 encoder_hidden_states=global_memory_batch,
-                encoder_attention_mask=layer_cross_mask,
+                encoder_attention_mask=cross_mask,
             )
             seq = outputs[0] if isinstance(outputs, tuple) else outputs
 
