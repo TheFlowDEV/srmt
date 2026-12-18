@@ -50,9 +50,9 @@ class MultiEnv(gymnasium.Wrapper):
         if env_cfg.target_num_agents is None:
             self.envs = [create_env(env_cfg, preprocessing_cfg)]
         else:
-            assert (
-                env_cfg.target_num_agents % env_cfg.grid_config.num_agents == 0
-            ), f"Target num must be divisible by num agents: env_cfg.target_num_agents = {env_cfg.target_num_agents}, env_cfg.grid_config.num_agents = {env_cfg.grid_config.num_agents}"
+            assert env_cfg.target_num_agents % env_cfg.grid_config.num_agents == 0, (
+                f"Target num must be divisible by num agents: env_cfg.target_num_agents = {env_cfg.target_num_agents}, env_cfg.grid_config.num_agents = {env_cfg.grid_config.num_agents}"
+            )
             num_envs = env_cfg.target_num_agents // env_cfg.grid_config.num_agents
             self.envs = [
                 create_env(env_cfg, preprocessing_cfg) for _ in range(num_envs)

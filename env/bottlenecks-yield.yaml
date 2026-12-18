@@ -1,0 +1,86 @@
+# Fixed starts and targets. Coordinates are [row, column].
+bottlenecks9-v-yield-5-top:
+  base_map: bottlenecks9-v-train-330-5
+  agents_xy: [[3, 4], [4, 4]]
+  targets_xy: [[8, 6], [0, 2]]
+
+bottlenecks9-v-yield-5-bottom:
+  base_map: bottlenecks9-v-train-330-5
+  agents_xy: [[4, 4], [5, 4]]
+  targets_xy: [[8, 2], [0, 6]]
+
+bottlenecks9-v-yield-8-top:
+  base_map: bottlenecks9-v-train-330-8
+  agents_xy: [[4, 4], [5, 4]]
+  targets_xy: [[10, 1], [1, 7]]
+
+bottlenecks9-v-yield-8-bottom:
+  base_map: bottlenecks9-v-train-330-8
+  agents_xy: [[6, 4], [7, 4]]
+  targets_xy: [[10, 7], [1, 1]]
+
+bottlenecks9-v-yield-12-top:
+  base_map: bottlenecks9-v-train-330-12
+  agents_xy: [[5, 4], [6, 4]]
+  targets_xy: [[15, 5], [0, 3]]
+
+bottlenecks9-v-yield-12-bottom:
+  base_map: bottlenecks9-v-train-330-12
+  agents_xy: [[9, 4], [10, 4]]
+  targets_xy: [[15, 3], [0, 5]]
+
+# Evaluation starts taken at the first finish in the corresponding yield-5 episodes.
+bottlenecks9-v-after-yield-5-top:
+  base_map: bottlenecks9-v-train-330-5
+  agents_xy: [[8, 6], [8, 0]]
+  targets_xy: [[8, 6], [0, 2]]
+
+bottlenecks9-v-after-yield-5-bottom:
+  base_map: bottlenecks9-v-train-330-5
+  agents_xy: [[8, 2], [8, 0]]
+  targets_xy: [[8, 2], [0, 6]]
+
+# The corridor spans columns 3 through 15. After seven straight moves, the
+# agents are at columns 8 and 10. The changed cell is one column behind the
+# informed agent and three columns from the other agent.
+bottlenecks9-v-yield-pocket-right-open:
+  map: |-
+    ###################
+    #..##.#####.####..#
+    #.................#
+    #..#############..#
+    ###################
+  agents_xy: [[2, 1], [2, 17]]
+  targets_xy: [[3, 17], [3, 1]]
+
+bottlenecks9-v-yield-pocket-right-closed:
+  map: |-
+    ###################
+    #..##.##########..#
+    #.................#
+    #..#############..#
+    ###################
+  agents_xy: [[2, 1], [2, 17]]
+  targets_xy: [[3, 17], [3, 1]]
+
+# Mirror the layouts and exchange IDs so either agent can see the hidden cell
+# first. The IDs and routes still match between the open and closed versions.
+bottlenecks9-v-yield-pocket-left-open:
+  map: |-
+    ###################
+    #..####.#####.##..#
+    #.................#
+    #..#############..#
+    ###################
+  agents_xy: [[2, 1], [2, 17]]
+  targets_xy: [[3, 17], [3, 1]]
+
+bottlenecks9-v-yield-pocket-left-closed:
+  map: |-
+    ###################
+    #..##########.##..#
+    #.................#
+    #..#############..#
+    ###################
+  agents_xy: [[2, 1], [2, 17]]
+  targets_xy: [[3, 17], [3, 1]]
