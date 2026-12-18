@@ -7,21 +7,24 @@ from srmt.training_utils import run, create_sf_config
 def recursive_update(experiment: dict, key, value):
     if key in experiment:
         experiment[key] = value
-        return True
-    else:
-        for k, v in experiment.items():
-            if isinstance(v, dict):
-                if recursive_update(v, key, value):
-                    return True
-        return False
+        return (key,)
+    for parent, child in experiment.items():
+        if isinstance(child, dict):
+            path = recursive_update(child, key, value)
+            if path:
+                return (parent, *path)
+    return ()
 
 
 def update_dict(target_dict, keys, values):
+    overrides = {}
     for key, value in zip(keys, values):
-        if recursive_update(target_dict, key, value):
-            print(f"Updated {key} to {value}")
-        else:
+        path = recursive_update(target_dict, key, value)
+        if not path:
             raise KeyError(f"Could not find {key} in experiment")
+        overrides[path] = value
+        print(f"Updated {key} to {value}")
+    return overrides
 
 
 def parse_value(val: str):
@@ -74,8 +77,8 @@ def main():
     experiment = ExperimentBtlnck()
     experiment = create_sf_config(experiment).__dict__
     keys, values = parse_args_to_items(list(argv))
-    update_dict(experiment, keys, values)
-    run(config=experiment)
+    overrides = update_dict(experiment, keys, values)
+    run(config=experiment, cli_overrides=overrides)
 
 
 if __name__ == "__main__":

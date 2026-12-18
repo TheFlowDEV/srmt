@@ -185,7 +185,6 @@ class FollowerInference:
                     "global_xy",
                     "after_reset",
                 ]:
-
                     continue
                 if not isinstance(observations[0][key], str):
                     obs_dict[key] = [o[key] for o in observations]
@@ -245,6 +244,7 @@ class AttnCoreMemInferenceConfig(AlgoBase, extra=Extra.forbid):
     training_config: Optional[Experiment] = None
     custom_path_to_weights: Optional[str] = None
     checkpoint_type: Literal["best", "latest"] = "latest"
+    deterministic: bool = False
     seed: Optional[int] = 42
 
     @classmethod
@@ -354,8 +354,16 @@ class AttnCoreMemInference(FollowerInference):
         self.step = 0
 
     def act(self, observations, custom_num_agents=None, infos=None):
-        if custom_num_agents is not None:
-            self.env_num_agents = custom_num_agents
+        target_num_agents = (
+            custom_num_agents if custom_num_agents is not None else len(observations)
+        )
+        if target_num_agents != self.env_num_agents:
+            self.env_num_agents = target_num_agents
+            self.rnn_states = None
+            self.agent_memory = None
+            self.global_memory = None
+            self.history_seq = None
+            self.env_agent_buffer_rollout_info = None
         if hasattr(self.net, "core") and hasattr(self.net.core, "num_agents"):
             self.net.core.num_agents = self.env_num_agents
         self.rnn_states = (
@@ -428,9 +436,9 @@ class AttnCoreMemInference(FollowerInference):
                 else self.history_seq
             )
         obs = AttrDict(self.transform_dict_observations(observations))
-        assert (
-            len(observations) == self.env_num_agents
-        ), f"len(observations) {len(observations)}, self.env_num_agents {self.env_num_agents}"
+        assert len(observations) == self.env_num_agents, (
+            f"len(observations) {len(observations)}, self.env_num_agents {self.env_num_agents}"
+        )
         with torch.no_grad():
             policy_outputs = self.net(
                 prepare_and_normalize_obs(self.net, obs),
@@ -457,8 +465,11 @@ class AttnCoreMemInference(FollowerInference):
             )
 
         self.step += 1
-
-        return policy_outputs["actions"].detach().cpu().numpy(), policy_outputs_cpu
+        if self.algo_cfg.deterministic:
+            actions = policy_outputs["action_logits"].argmax(dim=-1).detach().cpu().numpy()
+        else:
+            actions = policy_outputs["actions"].detach().cpu().numpy()
+        return actions, policy_outputs_cpu
 
     def reset_states(self):
         torch.manual_seed(self.algo_cfg.seed)
@@ -490,7 +501,6 @@ class AttnCoreMemInference(FollowerInference):
                     "global_xy",
                     "after_reset",
                 ]:
-
                     continue
                 if not isinstance(observations[0][key], str):
                     obs_dict[key] = [o[key] for o in observations]

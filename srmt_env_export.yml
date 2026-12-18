@@ -189,7 +189,7 @@ dependencies:
       - platformdirs==4.2.2
       - plotly==5.23.0
       - pluggy==1.5.0
-      - git+https://github.com/TheFlowDEV/pogema-srmt@551170c2fc5b94907a434f92ab3c9509e2ed00bd
+      - git+https://github.com/TheFlowDEV/pogema-srmt@643b142e945ff11251a9cade197d3f2d575455b1
       - git+https://github.com/TheFlowDEV/pogema-toolbox-srmt@8cc83f3feafc2e3d329844be20fc2d4470722612
       - portpicker==1.2.0
       - probscale==0.2.3
@@ -235,7 +235,7 @@ dependencies:
       - s3transfer==0.10.2
       - sacred==0.8.0
       - safetensors==0.4.3
-      - git+https://github.com/TheFlowDEV/sample-factory-srmt@62b51655f6d7a0951862c4d73bbbf5b9e304a259
+      - git+https://github.com/TheFlowDEV/sample-factory-srmt@ce047b305fe3ef74e53350f8fa62086d745ad0d7
       - scikit-learn==1.5.1
       - scipy==1.13.1
       - seaborn==0.13.2

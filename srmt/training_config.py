@@ -22,9 +22,7 @@ class DecMAPFConfig(GridConfig):
     num_agents: int = 2
     obs_radius: int = 3
     max_episode_steps: int = 512
-    map_name: str = (
-        "(bottlenecks9-v-train-330-|wc3-[A-P]|sc1-[A-S]|sc1-TaleofTwoCities|street-[A-P]|mazes-s[0-9]_|mazes-s[1-3][0-9]_|random-s[0-9]_|random-s[1-3][0-9]_)"
-    )
+    map_name: str = "(bottlenecks9-v-train-330-|wc3-[A-P]|sc1-[A-S]|sc1-TaleofTwoCities|street-[A-P]|mazes-s[0-9]_|mazes-s[1-3][0-9]_|random-s[0-9]_|random-s[1-3][0-9]_)"
     non_random_possible_targets: bool = False
     # size: int = 8
     seed: Optional[int] = None
@@ -49,6 +47,7 @@ class Environment(
     target_num_agents: Optional[int] = None
     agent_bins: Optional[list] = [64, 128, 256, 256]
     use_maps: bool = True
+    episode_steps_slack: Optional[int] = None
 
     every_step_metrics: bool = False
 
@@ -186,6 +185,7 @@ class EnvironmentBtlnck(Environment):
     use_maps: bool = True
     target_num_agents: Optional[int] = None
     agent_bins: Optional[list] = None
+    episode_steps_slack: Optional[int] = 35
     grid_config: DecMAPFConfig = DecMAPFConfig(
         on_target="finish",
         max_episode_steps=512,
@@ -200,17 +200,17 @@ class ExperimentBtlnck(Experiment):
     environment: EnvironmentBtlnck = EnvironmentBtlnck()  #
     encoder: EncoderConfig = EncoderConfig(
         extra_fc_layers=1,
-        hidden_size=16,
-        num_filters=8,
+        hidden_size=64,
+        num_filters=16,
         num_res_blocks=1,
     )
     batch_size: int = 128
 
-    encoder_mlp_layers = [16]
+    encoder_mlp_layers = [64]
     decoder_mlp_layers = []
 
     core: CoreConfig = CoreConfig(
-        core_hidden_size=16,
+        core_hidden_size=64,
         num_attention_heads=4,  # 4,
         max_position_embeddings=16384,
     )
@@ -221,6 +221,8 @@ class ExperimentBtlnck(Experiment):
         reset_dynamic_cost=False,
         intrinsic_target_reward=0.01,
         network_input_radius=2,
+        blocked_move_penalty=0.02,
+        agent_tag_bits=8,
         anontargets=True,
         target_reward=True,
         reversed_reward=False,
@@ -243,10 +245,9 @@ class ExperimentBtlnck(Experiment):
     rollout: int = 32
     num_workers: int = 4
 
-    mem_recurrence: int = 2
-
-    recurrence: int = 2
-    rnn_size: int = 16
+    mem_recurrence: int = 16
+    recurrence: int = 16
+    rnn_size: int = 64
     use_rnn: bool = False
 
     ppo_clip_ratio: float = 0.2
@@ -265,7 +266,7 @@ class ExperimentBtlnck(Experiment):
     num_batches_to_accumulate: int = 1
     normalize_input: bool = False
     decoder_mlp_layers = []
-    save_best_metric: str = "reward"
+    save_best_metric: str = "CSR_then_makespan"
     value_bootstrap: bool = True
     save_milestones_sec: int = -1
     save_every_sec: int = 600
@@ -320,9 +321,9 @@ class EnvironmentTMaze(Environment):
 
 
 class ExperimentTMaze(Experiment):
-
     environment: EnvironmentTMaze = EnvironmentTMaze(
-        maze_length=16, intra_num_agents=1  # 2
+        maze_length=16,
+        intra_num_agents=1,  # 2
     )
     encoder: EncoderConfig = EncoderConfig(
         extra_fc_layers=1,

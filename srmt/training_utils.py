@@ -1,5 +1,7 @@
 import json
 from argparse import Namespace
+from copy import deepcopy
+from pathlib import Path
 
 import yaml
 from sample_factory.cfg.arguments import parse_sf_args, parse_full_cfg
@@ -11,7 +13,7 @@ import wandb
 
 from srmt.training_config import Experiment
 
-from sample_factory.utils.utils import log
+from sample_factory.utils.utils import cfg_file, log
 
 from srmt.register_env import register_custom_components
 from srmt.register_training_utils import (
@@ -29,7 +31,33 @@ def create_sf_config(exp: Experiment):
     return final_cfg
 
 
-def run(config=None):
+def apply_cli_overrides(cfg, overrides):
+    saved_config = {}
+    if cfg.restart_behavior == "resume" and any(len(path) > 1 for path in overrides):
+        path = Path(cfg_file(cfg))
+        if path.is_file():
+            saved_config = json.loads(path.read_text(encoding="utf-8"))
+
+    # Sample Factory replaces top-level settings on resume. Merge nested overrides
+    # into the saved section first so settings omitted from the command survive.
+    for (field, *nested), value in overrides.items():
+        if nested:
+            if field not in cfg.cli_args:
+                cfg.cli_args[field] = deepcopy(
+                    saved_config.get(field, getattr(cfg, field))
+                )
+            section = cfg.cli_args[field]
+            for key in nested[:-1]:
+                section = section.setdefault(key, {})
+            section[nested[-1]] = value
+        else:
+            cfg.cli_args[field] = value
+
+    for field, value in cfg.cli_args.items():
+        setattr(cfg, field, value)
+
+
+def run(config=None, cli_overrides=None):
 
     register_custom_model()
 
@@ -111,8 +139,17 @@ def run(config=None):
             name=wandb_run_name,
         )
     sfconfig = create_sf_config(exp)
+    if cli_overrides:
+        apply_cli_overrides(sfconfig, cli_overrides)
 
     flat_config, runner = make_runner(sfconfig)
+    log.info(
+        "Checkpoint settings: save_best_metric=%s, save_best_after=%s, save_every_sec=%s, save_milestones_sec=%s",
+        flat_config.save_best_metric,
+        flat_config.save_best_after,
+        flat_config.save_every_sec,
+        flat_config.save_milestones_sec,
+    )
     register_msg_handlers(flat_config, runner)
     status = runner.init()
     if status == ExperimentStatus.SUCCESS:
