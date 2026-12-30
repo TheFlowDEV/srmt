@@ -6,7 +6,8 @@ map_files = [
     "bottlenecks-9-330",
     "bottlenecks-9-330-variants",
     "test-bottlenecks-9-31000",
-    "warehouse"
+    "warehouse",
+    "training-maps",
 ]
 
 maps = {}
