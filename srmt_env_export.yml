@@ -189,7 +189,7 @@ dependencies:
       - platformdirs==4.2.2
       - plotly==5.23.0
       - pluggy==1.5.0
-      - git+https://github.com/TheFlowDEV/pogema-srmt@643b142e945ff11251a9cade197d3f2d575455b1
+      - git+https://github.com/TheFlowDEV/pogema-srmt@ba0775e217a0d86fbc169a23c6730d9b4145bb40
       - git+https://github.com/TheFlowDEV/pogema-toolbox-srmt@8cc83f3feafc2e3d329844be20fc2d4470722612
       - portpicker==1.2.0
       - probscale==0.2.3
