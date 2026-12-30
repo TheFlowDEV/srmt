@@ -1,3 +1,4 @@
+import math
 from collections import defaultdict, deque
 from typing import Literal
 
@@ -233,6 +234,8 @@ class CoreConfig(BaseModel):
     attn_pdrop: float = 0.0
     resid_pdrop: float = 0.0
     sync_comm: bool = False
+    far_sector_pool: bool = False
+    history_len: int = -1
 
 
 
@@ -300,9 +303,17 @@ class TransformerCore(ModelCore):
         """
 
         self.sync_comm = self.core_cfg.sync_comm
+        self.far_sector_pool = self.core_cfg.far_sector_pool
+        self.history_len = self.core_cfg.history_len
+        if self.history_len is not None and self.history_len < -1:
+            raise ValueError(
+                f"history_len должен быть -1 (полный буфер) или >= 0, получено: {self.history_len}"
+            )
 
         # Перед созданием GPT2Config обязательно убираем custom параметры
         core_cfg_copy.pop("sync_comm", None)
+        core_cfg_copy.pop("far_sector_pool", None)
+        core_cfg_copy.pop("history_len", None)
         core_cfg_copy["hidden_size"] = core_cfg_copy.pop("core_hidden_size")
         core_cfg_copy["attn_pdrop"] = self.core_cfg.attn_pdrop
         core_cfg_copy["resid_pdrop"] = self.core_cfg.resid_pdrop
@@ -347,6 +358,10 @@ class TransformerCore(ModelCore):
 
         if self.sector_rings not in (1, 2):
             raise ValueError(f"sector_rings должен быть 1 или 2, получено: {self.sector_rings}")
+        if self.far_sector_pool and not self.use_sector_comm:
+            raise ValueError(
+                "far_sector_pool=True требует preprocessing.include_sector_comm=True"
+            )
 
         self.radio_xy_dim = 2 if self.use_sector_comm else 0
         obs_input_size = input_size - self.radio_xy_dim
@@ -365,6 +380,13 @@ class TransformerCore(ModelCore):
             num_sector_tokens = 18 if self.sector_rings == 2 else 10
             self.sector_embed = nn.Embedding(num_sector_tokens, self.layer_size)
             nn.init.normal_(self.sector_embed.weight, std=0.2)
+            if self.far_sector_pool:
+                # 8 равноугольных (45°) дальних пулов (d > near_radius) + кодирование плотности log1p(count)
+                self.far_sector_embed = nn.Embedding(8, self.layer_size)
+                nn.init.normal_(self.far_sector_embed.weight, std=0.2)
+                self.far_count_proj = nn.Linear(1, self.layer_size)
+                nn.init.normal_(self.far_count_proj.weight, std=0.05)
+                nn.init.zeros_(self.far_count_proj.bias)
         else:
             self.self_embed = nn.Parameter(torch.randn(1, 1, self.layer_size) * 0.2)
             self.other_embed = nn.Parameter(torch.randn(1, 1, self.layer_size) * 0.2)
@@ -526,13 +548,22 @@ class TransformerCore(ModelCore):
             tokens.append(state.unsqueeze(1) + self.mem_token_embed)
 
         seq_len_history = 0
+        history_seq_full = None
         if history_seq is not None and history_seq.size(1) > 0:
-            history_seq = history_seq.unflatten(dim=1, sizes=(-1, self.layer_size))
-            seq_len_history = history_seq.size(1)
-            hist_pos = torch.arange(
-                0, seq_len_history, dtype=torch.long, device=device
-            ).unsqueeze(0)
-            tokens.append(history_seq + self.wpe(hist_pos))
+            history_seq_full = history_seq.unflatten(dim=1, sizes=(-1, self.layer_size))
+            buf_len = history_seq_full.size(1)
+            use_len = (
+                buf_len
+                if self.history_len is None or self.history_len < 0
+                else min(self.history_len, buf_len)
+            )
+            if use_len > 0:
+                hist_window = history_seq_full[:, -use_len:, :]
+                seq_len_history = use_len
+                hist_pos = torch.arange(
+                    0, seq_len_history, dtype=torch.long, device=device
+                ).unsqueeze(0)
+                tokens.append(hist_window + self.wpe(hist_pos))
 
         cur_pos = torch.tensor(
             [seq_len_history], dtype=torch.long, device=device
@@ -616,6 +647,10 @@ class TransformerCore(ModelCore):
             # Роли: "Я" vs "Напарник"
             is_self = (slots == agent_ids[:, None])  # (B, N)
 
+            raw_intents = global_memory_batch
+            diff = None
+            chebyshev = None
+
             if self.use_sector_comm:
                 if agent_pos is not None and global_state_indices is not None:
                     pos_padded = torch.cat(
@@ -659,8 +694,6 @@ class TransformerCore(ModelCore):
                     is_self.unsqueeze(-1), self.self_embed, self.other_embed
                 )
 
-            global_memory_batch = self.mem_ln(global_memory_batch + roles)
-
             if metadata is not None and metadata.shape[1] >= 3 + num_agents:
                 active = metadata[:, 3 : 3 + num_agents] > 0
             else:
@@ -671,10 +704,55 @@ class TransformerCore(ModelCore):
             if present is not None:
                 active = active & present
 
-            allowed = active | (~active.any(dim=1, keepdim=True) & (slots == 0))
-            global_memory_batch = global_memory_batch.masked_fill(
-                ~allowed.unsqueeze(-1), 0.0
-            )
+            if self.far_sector_pool:
+                if diff is not None and chebyshev is not None:
+                    is_far_peer = active & (~is_self) & (chebyshev > self.near_radius)
+                    angle = torch.atan2(diff[..., 1], diff[..., 0])
+                    far_bin = torch.remainder(
+                        torch.round(angle / (math.pi / 4.0)).long(), 8
+                    )
+                else:
+                    is_far_peer = torch.zeros_like(active)
+                    far_bin = torch.zeros(
+                        (batch_size, num_agents), dtype=torch.long, device=device
+                    )
+
+                bins_arange = torch.arange(8, device=device)
+                # (B, 8, N): агент j активен, d > near_radius и попадает в 45°-сектор k
+                far_dir_mask = is_far_peer.unsqueeze(1) & (
+                    far_bin.unsqueeze(1) == bins_arange.view(1, 8, 1)
+                )
+                far_counts = far_dir_mask.sum(dim=-1, keepdim=True)  # (B, 8, 1)
+                far_allowed = far_counts.squeeze(-1) > 0  # (B, 8)
+                far_weights = far_dir_mask.to(raw_intents.dtype) / far_counts.clamp(
+                    min=1
+                ).to(raw_intents.dtype)
+                far_intents = torch.bmm(far_weights, raw_intents)  # (B, 8, D)
+                far_roles = self.far_sector_embed(bins_arange).unsqueeze(0)  # (1, 8, D)
+                far_density = self.far_count_proj(
+                    torch.log1p(far_counts.to(raw_intents.dtype))
+                )
+                far_memory = self.mem_ln(far_intents + far_roles + far_density)
+                far_memory = far_memory.masked_fill(~far_allowed.unsqueeze(-1), 0.0)
+
+                near_allowed = active & (~is_far_peer)
+                any_allowed = near_allowed.any(dim=1, keepdim=True) | far_allowed.any(
+                    dim=1, keepdim=True
+                )
+                near_allowed = near_allowed | (~any_allowed & (slots == 0))
+                near_memory = self.mem_ln(raw_intents + roles).masked_fill(
+                    ~near_allowed.unsqueeze(-1), 0.0
+                )
+
+                global_memory_batch = torch.cat([near_memory, far_memory], dim=1)
+                allowed = torch.cat([near_allowed, far_allowed], dim=1)
+            else:
+                global_memory_batch = self.mem_ln(raw_intents + roles)
+                allowed = active | (~active.any(dim=1, keepdim=True) & (slots == 0))
+                global_memory_batch = global_memory_batch.masked_fill(
+                    ~allowed.unsqueeze(-1), 0.0
+                )
+
             mask_val = torch.tensor(-1e4, dtype=seq.dtype, device=device)
             cross_mask = torch.where(
                 allowed, torch.tensor(0.0, dtype=seq.dtype, device=device), mask_val
@@ -701,8 +779,10 @@ class TransformerCore(ModelCore):
             new_state = inp
 
         new_history_seq = None
-        if history_seq is not None and seq_len_history > 0:
-            new_history_seq = torch.cat([history_seq[:, 1:], inp.unsqueeze(1)], dim=1)
+        if history_seq_full is not None:
+            new_history_seq = torch.cat(
+                [history_seq_full[:, 1:], inp.unsqueeze(1)], dim=1
+            )
             new_history_seq = new_history_seq.flatten(start_dim=1)
 
         if self.use_global_memory:

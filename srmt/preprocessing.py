@@ -19,6 +19,7 @@ class PreprocessorConfig(PlannerConfig):
     positive_reward: bool = False
     record_progress_reward: bool = False
     blocked_move_penalty: float = Field(default=0.0, ge=0.0)
+    penalize_wall_bump: bool = True
     step_penalty: float = -0.001
     any_move_reward: bool = False
     meta_agent: bool = False
@@ -168,7 +169,12 @@ class FollowerWrapper(ObservationWrapper):
                 else {}
             )
             was_on_goal = bool(agent_info.get("was_on_goal", False))
-            blocked = bool(agent_info.get("step_collision", False)) and not was_on_goal
+            wall_hit = self._cfg.penalize_wall_bump and bool(
+                agent_info.get("wall_collision", False)
+            )
+            blocked = (
+                bool(agent_info.get("step_collision", False)) or wall_hit
+            ) and not was_on_goal
 
             cur_xy = tuple(obs["xy"])
             prev_xy = self._prev_xy[agent_idx] if self._prev_xy is not None else cur_xy
@@ -356,9 +362,12 @@ class FollowerWrapper(ObservationWrapper):
         reward = self.get_intrinsic_rewards(reward, action=action, obs=raw_obs)
         if self._cfg.blocked_move_penalty:
             for agent_idx, agent_info in enumerate(info):
-                if agent_info.get("step_collision") and not agent_info.get(
-                    "was_on_goal"
-                ):
+                was_on_goal = bool(agent_info.get("was_on_goal", False))
+                agent_hit = bool(agent_info.get("step_collision", False))
+                wall_hit = self._cfg.penalize_wall_bump and bool(
+                    agent_info.get("wall_collision", False)
+                )
+                if (agent_hit or wall_hit) and not was_on_goal:
                     reward[agent_idx] -= self._cfg.blocked_move_penalty
 
         return (
