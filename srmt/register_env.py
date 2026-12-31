@@ -1,4 +1,6 @@
+from copy import deepcopy
 import numpy as np
+from gymnasium.spaces import Box
 from sample_factory.utils.typing import Env
 from sample_factory.envs.env_utils import register_env
 from sample_factory.utils.attr_dict import AttrDict
@@ -45,33 +47,43 @@ def create_register_env_pogematmaze(
     return env
 
 
+def _attach_sub_env_id(obs_list, sub_env_idx: int):
+    tag = np.array([float(sub_env_idx)], dtype=np.float32)
+    for agent_obs in obs_list:
+        if isinstance(agent_obs, dict):
+            agent_obs["sub_env_id"] = tag.copy()
+    return obs_list
+
+
 class MultiEnv(gymnasium.Wrapper):
     def __init__(self, env_cfg: Environment, preprocessing_cfg: PreprocessorConfig):
         if env_cfg.target_num_agents is None:
-            self.envs = [create_env(env_cfg, preprocessing_cfg)]
+            self.envs = [create_env(deepcopy(env_cfg), preprocessing_cfg)]
         else:
             assert env_cfg.target_num_agents % env_cfg.grid_config.num_agents == 0, (
                 f"Target num must be divisible by num agents: env_cfg.target_num_agents = {env_cfg.target_num_agents}, env_cfg.grid_config.num_agents = {env_cfg.grid_config.num_agents}"
             )
             num_envs = env_cfg.target_num_agents // env_cfg.grid_config.num_agents
             self.envs = [
-                create_env(env_cfg, preprocessing_cfg) for _ in range(num_envs)
+                create_env(deepcopy(env_cfg), preprocessing_cfg)
+                for _ in range(num_envs)
             ]
         super().__init__(self.envs[0])
+        if hasattr(self.observation_space, "spaces"):
+            self.observation_space = deepcopy(self.observation_space)
+            self.observation_space["sub_env_id"] = Box(
+                0.0, 1e6, shape=(1,), dtype=np.float32
+            )
 
     def step(self, actions):
         obs, rewards, dones, truncated, infos = [], [], [], [], []
         last_agents = 0
-        for env in self.envs:
-            # here we build a single env with huge num of agents and then internally slice the huge action list into sets of actions
-            # for smaller groups of agents like they were independant envs with small num of agents
-            # this approach does not take into account interaction and mutual influence of agents of huge env that belong to different small envs
-            # to truly separate huge env into smaller ones we must localize and separate areas of possible movements for each small env
-            # for them to not interfere
+        for idx, env in enumerate(self.envs):
             env_num_agents = env.get_num_agents()
             action = actions[last_agents : last_agents + env_num_agents]
             last_agents = last_agents + env_num_agents
             o, r, d, t, i = env.step(action)
+            _attach_sub_env_id(o, idx)
             obs += o
             rewards += r
             dones += d
@@ -79,13 +91,18 @@ class MultiEnv(gymnasium.Wrapper):
             infos += i
         return obs, rewards, dones, truncated, infos
 
-    def reset(self, seed, **kwargs):
+    def reset(self, seed=None, **kwargs):
         obs = []
         for idx, env in enumerate(self.envs):
-            inner_seed = seed + idx
+            inner_seed = None if seed is None else seed + idx
             o, _ = env.reset(seed=inner_seed, **kwargs)
+            _attach_sub_env_id(o, idx)
             obs += o
         return obs, {}
+
+    def close(self):
+        for env in self.envs:
+            env.close()
 
     def sample_actions(self):
         actions = []

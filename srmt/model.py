@@ -171,6 +171,12 @@ class ResnetEncoder(Encoder):
             hasattr(obs_space, "spaces") and "radio_xy" in obs_space.spaces
         )
         self.radio_xy_dim = obs_space["radio_xy"].shape[0] if self.use_sector_comm else 0
+        self.use_sub_env_id = (
+            hasattr(obs_space, "spaces") and "sub_env_id" in obs_space.spaces
+        )
+        self.sub_env_id_dim = (
+            obs_space["sub_env_id"].shape[0] if self.use_sub_env_id else 0
+        )
 
         prepro = getattr(cfg, "preprocessing", {}) or {}
         expected_sector = (
@@ -185,7 +191,7 @@ class ResnetEncoder(Encoder):
         # log.debug('Mem layer output size: %r', self.mem_out_size)
 
     def get_out_size(self) -> int:
-        return self.encoder_out_size + self.radio_xy_dim
+        return self.encoder_out_size + self.radio_xy_dim + self.sub_env_id_dim
 
     def forward(self, obs_dict):
         # print(f"resnet obs {x['obs'].shape}")
@@ -213,6 +219,8 @@ class ResnetEncoder(Encoder):
             x = x + self.goal_dist_proj(obs_dict["goal_dist"])
         if self.use_sector_comm:
             x = torch.cat([x, obs_dict["radio_xy"]], dim=-1)
+        if self.use_sub_env_id:
+            x = torch.cat([x, obs_dict["sub_env_id"]], dim=-1)
         # print(f"encoder out {x.shape}")
         return x
 
@@ -261,7 +269,12 @@ class BidirectionalSelfAttention(nn.Module):
 class TransformerCore(ModelCore):
     def __init__(self, cfg: Config, input_size: int):
         super().__init__(cfg)
-        self.num_agents = cfg.environment["grid_config"]["num_agents"]
+        target_num_agents = cfg.environment.get("target_num_agents")
+        self.num_agents = (
+            int(target_num_agents)
+            if target_num_agents is not None
+            else cfg.environment["grid_config"]["num_agents"]
+        )
         core_cfg_copy = cfg.core.copy()
         self.core_cfg: CoreConfig = CoreConfig(**cfg.core)
         self.use_memory = cfg.core_memory
@@ -364,7 +377,17 @@ class TransformerCore(ModelCore):
             )
 
         self.radio_xy_dim = 2 if self.use_sector_comm else 0
-        obs_input_size = input_size - self.radio_xy_dim
+        enc_cfg = getattr(cfg, "encoder", {}) or {}
+        if not isinstance(enc_cfg, dict):
+            enc_cfg = vars(enc_cfg)
+        rem_dim = input_size - self.radio_xy_dim
+        if enc_cfg.get("extra_fc_layers", 0):
+            expected_enc_out = int(enc_cfg["hidden_size"])
+            self.sub_env_id_dim = 1 if rem_dim == expected_enc_out + 1 else 0
+        else:
+            num_filters = int(enc_cfg.get("num_filters", 32))
+            self.sub_env_id_dim = 1 if (num_filters > 1 and rem_dim % num_filters == 1) else 0
+        obs_input_size = rem_dim - self.sub_env_id_dim
 
         self.in_proj = (
             nn.Identity()
@@ -516,12 +539,18 @@ class TransformerCore(ModelCore):
         device = head_output.device
 
         # 1. Приводим выход энкодера (например, 128) к скрытому размеру трансформера (512)
-        if self.radio_xy_dim > 0:
-            obs_feat = head_output[:, :-self.radio_xy_dim]
-            agent_pos = head_output[:, -self.radio_xy_dim:]
+        feat_end = head_output.size(-1)
+        if self.sub_env_id_dim > 0:
+            agent_sub_env = head_output[:, feat_end - self.sub_env_id_dim : feat_end]
+            feat_end -= self.sub_env_id_dim
         else:
-            obs_feat = head_output
+            agent_sub_env = None
+        if self.radio_xy_dim > 0:
+            agent_pos = head_output[:, feat_end - self.radio_xy_dim : feat_end]
+            feat_end -= self.radio_xy_dim
+        else:
             agent_pos = None
+        obs_feat = head_output[:, :feat_end]
 
         inp = self.in_proj(obs_feat)
 
@@ -703,6 +732,19 @@ class TransformerCore(ModelCore):
 
             if present is not None:
                 active = active & present
+
+            if agent_sub_env is not None and global_state_indices is not None:
+                sub_padded = torch.cat(
+                    [agent_sub_env, agent_sub_env.new_full((1, self.sub_env_id_dim), -1.0)],
+                    dim=0,
+                )
+                safe_idx = torch.clamp(global_state_indices, 0, batch_size)
+                team_sub_env = sub_padded[safe_idx].squeeze(-1)  # (B, N)
+                same_sub_env = (
+                    team_sub_env.round().long()
+                    == agent_sub_env.squeeze(-1).round().long().unsqueeze(1)
+                )
+                active = active & same_sub_env
 
             if self.far_sector_pool:
                 if diff is not None and chebyshev is not None:

@@ -1,3 +1,4 @@
+import ast
 from sys import argv
 
 from srmt.training_config import ExperimentBtlnck
@@ -38,6 +39,15 @@ def parse_value(val: str):
         return True
     if val_lower == "false":
         return False
+    if val_lower == "none":
+        return None
+    if (val.startswith("[") and val.endswith("]")) or (
+        val.startswith("(") and val.endswith(")")
+    ):
+        try:
+            return ast.literal_eval(val)
+        except (ValueError, SyntaxError):
+            pass
     try:
         if "." in val:
             return float(val)
